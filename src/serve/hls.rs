@@ -15,7 +15,9 @@ static TS_SEG: LazyLock<Regex> =
 /// Falls back to the lowest height when nothing fits.
 pub fn pick_variant(master_url: &str, master_text: &str, max_h: u32) -> String {
     let base = dirname(master_url);
-    let lines: Vec<&str> = master_text.split(['\r', '\n']).collect();
+    // `lines()` handles both LF and CRLF; splitting on ['\r','\n'] would leave an
+    // empty token between \r and \n and push each variant URL to i+2, skipping it.
+    let lines: Vec<&str> = master_text.lines().collect();
     let mut variants: Vec<(u32, String)> = Vec::new();
 
     for i in 0..lines.len() {
@@ -89,6 +91,13 @@ mod tests {
             720,
         );
         assert_eq!(url, "https://cdn.example/720/video.m3u8");
+    }
+
+    #[test]
+    fn handles_crlf_master() {
+        let crlf = MASTER.replace('\n', "\r\n");
+        let url = pick_variant("https://cdn.example/playlist.m3u8", &crlf, 1080);
+        assert_eq!(url, "https://cdn.example/1080/video.m3u8");
     }
 
     #[test]
