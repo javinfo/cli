@@ -5,7 +5,7 @@
 #   2. Commit, then: git tag v0.1.0 && git push origin v0.1.0
 #   3. This workflow builds assets and creates the release
 #
-# Asset names (for a future install.sh):
+# Asset names (consumed by install.sh):
 #   javinfo-<version>-<rust-target>.tar.gz
 #   sha256sums.txt
 
@@ -150,7 +150,20 @@ jobs:
           body: |
             Prebuilt `javinfo` binaries for **${{ needs.version.outputs.version }}**.
 
-            ### Install (manual)
+            ### Install (recommended)
+
+            ```bash
+            curl -fsSL https://javinfo.dev/install.sh | bash
+            # pin: VERSION=${{ needs.version.outputs.version }} curl -fsSL https://javinfo.dev/install.sh | bash
+            ```
+
+            Or from this repo until the domain is wired:
+
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash
+            ```
+
+            ### Manual
 
             1. Download the archive for your platform below.
             2. Extract the `javinfo` binary.
@@ -167,8 +180,6 @@ jobs:
             ```
 
             Verify downloads against `sha256sums.txt`.
-
-            A one-line installer (`curl -fsSL https://javinfo.dev/install.sh | sh`) will be added later.
           files: |
             artifacts/javinfo-*
             artifacts/sha256sums.txt

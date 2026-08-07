@@ -8,9 +8,38 @@ AI / coding agents: see [AGENTS.md](AGENTS.md) (`CLAUDE.md` links to the same fi
 
 ## Install
 
-### Prebuilt binaries (recommended)
+### One-line installer (recommended)
 
-GitHub Releases ship stripped release builds for common platforms:
+```bash
+curl -fsSL https://javinfo.dev/install.sh | bash
+```
+
+Until that URL is live, use the script from this repo:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/javinfo/cli/main/install.sh | bash
+```
+
+The script detects your OS/arch, downloads the matching GitHub Release asset, verifies `sha256sums.txt`, and installs to `~/.local/bin/javinfo`.
+
+| Env | Default | Meaning |
+|-----|---------|---------|
+| `VERSION` | latest | Pin a release, e.g. `VERSION=0.1.0` |
+| `INSTALL_DIR` | `~/.local/bin` | Where to place the `javinfo` binary |
+| `REPO` | `javinfo/cli` | GitHub `owner/repo` (forks) |
+| `NO_VERIFY` | `0` | Set `1` to skip checksum verification |
+
+```bash
+# examples
+VERSION=0.1.0 curl -fsSL https://javinfo.dev/install.sh | bash
+INSTALL_DIR=/usr/local/bin curl -fsSL https://javinfo.dev/install.sh | bash
+```
+
+Ensure the install dir is on your `PATH`.
+
+### Prebuilt binaries (manual)
+
+GitHub Releases ship stripped builds:
 
 | Platform | Archive |
 |----------|---------|
@@ -35,10 +64,6 @@ curl -fsSL \
 chmod +x ~/.local/bin/javinfo
 javinfo --version
 ```
-
-Ensure `~/.local/bin` is on your `PATH`.
-
-> **Coming soon:** `curl -fsSL https://javinfo.dev/install.sh | sh` will pick the right asset for you.
 
 ### From source
 

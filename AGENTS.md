@@ -157,7 +157,7 @@ src/
 - Targets (native runners only; aws-lc-sys): Linux gnu x86_64 + arm64, macOS arm64.
 - No Intel macOS prebuild (`macos-13` retired). No Windows prebuild until serve control is ported off Unix sockets.
 - Release profile already LTO + strip — do not weaken for “smaller CI time” without an explicit ask.
-- Planned (not in this repo yet): `https://javinfo.dev/install.sh` that downloads the matching asset.
+- Installer: [`install.sh`](install.sh) at repo root — detect OS/arch, download matching asset, verify `sha256sums.txt`, install to `INSTALL_DIR` (default `~/.local/bin`). Intended to be served at `https://javinfo.dev/install.sh` (hosting is outside this repo).
 - Do not bake API keys or private stream URLs into release artifacts.
 
 ## Sibling javinfo repos (context only)
