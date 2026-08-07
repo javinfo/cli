@@ -72,7 +72,7 @@ Entry: `src/main.rs` → `Cli::parse()` → match on `Commands`.
 | CLI | Module | Role |
 |-----|--------|------|
 | `login` | `commands/login.rs` | Save key + optional player scan |
-| `movie <code>` | `commands/movie.rs` | API lookup; default provider **`missav`** (HLS streams) |
+| `movie <code>` | `commands/movie.rs` | API lookup; no pin by default; optional `--providers` |
 | `status` | `commands/status.rs` | Auth + players + serve daemon overview |
 | `serve` / `serve open` / … | `commands/serve.rs` | Daemon lifecycle + open session |
 | `open <code>` | `commands/open.rs` | Alias for `serve open` (auto-start daemon) |
@@ -116,8 +116,8 @@ src/
 ### API client
 
 - Resolve titles and streams through the **javinfo API** only (no HTML scrape path).
-- `movie` defaults provider pin to **`missav`** so `result.extra.streams` includes HLS.
-- `serve` / `open` also resolve via the API (`missav` streams), then proxy locally.
+- `movie` does **not** pin providers (API waterfall). Optional `--providers missav` / `fanza,missav`.
+- `serve` / `open` always pin **`missav`** (HLS only), then proxy locally.
 
 ### LAN HLS serve
 

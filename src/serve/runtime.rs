@@ -30,7 +30,12 @@ impl RuntimePaths {
     }
 
     pub fn ensure_dir(&self) -> Result<()> {
-        fs::create_dir_all(&self.dir).with_context(|| format!("create {}", self.dir.display()))?;
+        fs::create_dir_all(&self.dir).with_context(|| {
+            format!(
+                "could not create runtime directory {} — check permissions",
+                self.dir.display()
+            )
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -79,8 +84,10 @@ pub struct ServeStateFile {
 
 impl ServeStateFile {
     pub fn write(&self, path: &std::path::Path) -> Result<()> {
-        let raw = serde_json::to_string_pretty(self).context("serialize serve.state")?;
-        fs::write(path, raw).with_context(|| format!("write {}", path.display()))?;
+        let raw = serde_json::to_string_pretty(self).context("could not serialize serve.state")?;
+        fs::write(path, raw).with_context(|| {
+            format!("could not write serve state to {}", path.display())
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -91,14 +98,19 @@ impl ServeStateFile {
 
     #[allow(dead_code)]
     pub fn read(path: &std::path::Path) -> Result<Self> {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("read {}", path.display()))?;
-        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
+        let raw = fs::read_to_string(path).with_context(|| {
+            format!("could not read serve state at {}", path.display())
+        })?;
+        serde_json::from_str(&raw).with_context(|| {
+            format!("serve state at {} is corrupt — try `javinfo serve stop`", path.display())
+        })
     }
 }
 
 pub fn write_pid(path: &std::path::Path, pid: u32) -> Result<()> {
-    fs::write(path, format!("{pid}\n")).with_context(|| format!("write {}", path.display()))?;
+    fs::write(path, format!("{pid}\n")).with_context(|| {
+        format!("could not write pid file {}", path.display())
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -146,6 +158,8 @@ pub fn require_unix_control() -> Result<()> {
     #[cfg(not(unix))]
     {
         use color_eyre::eyre::eyre;
-        Err(eyre!("serve daemon control requires Unix (socket + process control)"))
+        Err(eyre!(
+            "serve / open needs Unix (control socket + process control) — not available on this OS yet"
+        ))
     }
 }

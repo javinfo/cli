@@ -4,25 +4,22 @@ use tracing::info;
 use crate::api::JavinfoClient;
 use crate::cli::MovieArgs;
 
-const DEFAULT_PROVIDER: &str = "missav";
-
 pub async fn run(args: MovieArgs) -> Result<()> {
     let code = args.code.trim();
     if code.is_empty() {
-        bail!("code cannot be empty");
+        bail!("no DVD code given — example: `javinfo movie SSIS-001`");
     }
 
-    let provider = args
-        .provider
+    let providers = args
+        .providers
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_PROVIDER);
+        .filter(|s| !s.is_empty());
 
     let client = JavinfoClient::from_config()?;
-    info!(code, provider, "POST /movie");
+    info!(code, ?providers, "POST /movie");
 
-    let resp = client.movie(code, provider).await?;
+    let resp = client.movie(code, providers).await?;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -44,28 +41,17 @@ pub async fn run(args: MovieArgs) -> Result<()> {
         println!("{dvd}  source={source}  {title}");
     }
 
-    let streams = result
+    // Streams only appear when a provider that has HLS answered (typically missav).
+    if let Some(s) = result
         .and_then(|r| r.extra.as_ref())
-        .and_then(|e| e.streams.as_ref());
-
-    match streams {
-        Some(s) if !s.master.is_empty() => {
-            println!("master   {}", s.master);
-            for v in &s.variants {
-                println!("variant  {v}");
-            }
-            Ok(())
-        }
-        _ => {
-            if let Some(page) = result
-                .and_then(|r| r.extra.as_ref())
-                .and_then(|e| e.page_url.as_deref())
-            {
-                eprintln!("no streams in response (page: {page})");
-            } else {
-                eprintln!("no streams in response for provider `{provider}`");
-            }
-            bail!("missing result.extra.streams — pin missav or check the code");
+        .and_then(|e| e.streams.as_ref())
+        .filter(|s| !s.master.is_empty())
+    {
+        println!("master   {}", s.master);
+        for v in &s.variants {
+            println!("variant  {v}");
         }
     }
+
+    Ok(())
 }

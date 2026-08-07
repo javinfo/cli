@@ -281,7 +281,7 @@ fn status_response(state: &AppState, started_at_unix: u64) -> StatusResponse {
 }
 
 async fn write_json<W: AsyncWriteExt + Unpin>(writer: &mut W, resp: &ControlResponse) -> Result<()> {
-    let mut line = serde_json::to_string(resp).context("serialize control response")?;
+    let mut line = serde_json::to_string(resp).context("could not encode control response")?;
     line.push('\n');
     writer.write_all(line.as_bytes()).await?;
     writer.flush().await?;
@@ -291,45 +291,48 @@ async fn write_json<W: AsyncWriteExt + Unpin>(writer: &mut W, resp: &ControlResp
 /// Send one control request and parse the response.
 pub async fn rpc(sock: &Path, req: &ControlRequest) -> Result<ControlResponse> {
     runtime::require_unix_control()?;
-    let stream = UnixStream::connect(sock)
-        .await
-        .with_context(|| format!("connect control socket {}", sock.display()))?;
+    let stream = UnixStream::connect(sock).await.with_context(|| {
+        format!(
+            "could not connect to serve daemon at {} — is it running? try `javinfo serve status`",
+            sock.display()
+        )
+    })?;
     let (reader, mut writer) = stream.into_split();
-    let mut line = serde_json::to_string(req).context("serialize control request")?;
+    let mut line = serde_json::to_string(req).context("could not encode control request")?;
     line.push('\n');
     writer.write_all(line.as_bytes()).await?;
     writer.flush().await?;
 
     let mut lines = BufReader::new(reader).lines();
     let Some(resp_line) = lines.next_line().await? else {
-        bail!("control server closed connection without response");
+        bail!("serve daemon closed the control connection without answering");
     };
-    let resp: ControlResponse =
-        serde_json::from_str(&resp_line).context("parse control response")?;
+    let resp: ControlResponse = serde_json::from_str(&resp_line)
+        .context("serve daemon returned an unreadable control response")?;
     Ok(resp)
 }
 
 pub async fn rpc_open(sock: &Path, req: ControlRequest) -> Result<OpenResponse> {
     match rpc(sock, &req).await? {
         ControlResponse::Open(r) => Ok(r),
-        ControlResponse::Err { error } => bail!("{error}"),
-        other => bail!("unexpected control response: {other:?}"),
+        ControlResponse::Err { error } => bail!("serve daemon refused open: {error}"),
+        other => bail!("serve daemon returned an unexpected reply for open: {other:?}"),
     }
 }
 
 pub async fn rpc_status(sock: &Path) -> Result<StatusResponse> {
     match rpc(sock, &ControlRequest::Status).await? {
         ControlResponse::Status(r) => Ok(r),
-        ControlResponse::Err { error } => bail!("{error}"),
-        other => bail!("unexpected control response: {other:?}"),
+        ControlResponse::Err { error } => bail!("serve daemon refused status: {error}"),
+        other => bail!("serve daemon returned an unexpected reply for status: {other:?}"),
     }
 }
 
 pub async fn rpc_stop(sock: &Path) -> Result<()> {
     match rpc(sock, &ControlRequest::Stop).await? {
         ControlResponse::Stop(_) => Ok(()),
-        ControlResponse::Err { error } => bail!("{error}"),
-        other => bail!("unexpected control response: {other:?}"),
+        ControlResponse::Err { error } => bail!("serve daemon refused stop: {error}"),
+        other => bail!("serve daemon returned an unexpected reply for stop: {other:?}"),
     }
 }
 
@@ -366,15 +369,24 @@ pub async fn ensure_daemon(
     paths.ensure_dir()?;
     paths.cleanup_stale();
 
-    let exe = std::env::current_exe().context("resolve current executable")?;
+    let exe = std::env::current_exe()
+        .context("could not find this javinfo binary to start the serve daemon")?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&paths.log)
-        .with_context(|| format!("open log {}", paths.log.display()))?;
-    let log_err = log
-        .try_clone()
-        .with_context(|| format!("clone log {}", paths.log.display()))?;
+        .with_context(|| {
+            format!(
+                "could not open serve log at {} — check permissions",
+                paths.log.display()
+            )
+        })?;
+    let log_err = log.try_clone().with_context(|| {
+        format!(
+            "could not open serve log at {} for stderr",
+            paths.log.display()
+        )
+    })?;
 
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("serve")
@@ -403,7 +415,9 @@ pub async fn ensure_daemon(
         }
     }
 
-    let child = cmd.spawn().context("spawn serve daemon")?;
+    let child = cmd
+        .spawn()
+        .context("could not start the serve daemon process")?;
     info!(pid = child.id(), "started serve daemon");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -415,7 +429,7 @@ pub async fn ensure_daemon(
     }
 
     Err(eyre!(
-        "serve daemon did not become ready (see {})",
+        "serve daemon did not become ready in time — check the log at {}",
         paths.log.display()
     ))
 }

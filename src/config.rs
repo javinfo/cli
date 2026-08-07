@@ -29,7 +29,9 @@ impl Config {
     pub fn config_dir() -> Result<PathBuf> {
         directories::ProjectDirs::from("", "", "javinfo")
             .map(|d| d.config_dir().to_path_buf())
-            .ok_or_else(|| eyre!("could not resolve config directory (no home dir?)"))
+            .ok_or_else(|| {
+                eyre!("could not find a config directory — is HOME (or XDG_CONFIG_HOME) set?")
+            })
     }
 
     pub fn config_path() -> Result<PathBuf> {
@@ -42,19 +44,31 @@ impl Config {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("read config {}", path.display()))?;
-        let cfg: Self = toml::from_str(&raw)
-            .with_context(|| format!("parse config {}", path.display()))?;
+        let raw = fs::read_to_string(&path).with_context(|| {
+            format!(
+                "could not read config at {} — check permissions",
+                path.display()
+            )
+        })?;
+        let cfg: Self = toml::from_str(&raw).with_context(|| {
+            format!(
+                "config at {} is not valid TOML — fix it or delete the file and run `javinfo login`",
+                path.display()
+            )
+        })?;
         Ok(cfg)
     }
 
     pub fn save(&self) -> Result<PathBuf> {
         let dir = Self::config_dir()?;
-        fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        fs::create_dir_all(&dir).with_context(|| {
+            format!("could not create config directory {}", dir.display())
+        })?;
         let path = dir.join(CONFIG_FILE);
-        let raw = toml::to_string_pretty(self).context("serialize config")?;
-        fs::write(&path, raw).with_context(|| format!("write {}", path.display()))?;
+        let raw = toml::to_string_pretty(self).context("could not serialize config")?;
+        fs::write(&path, raw).with_context(|| {
+            format!("could not write config to {} — check permissions", path.display())
+        })?;
         set_private_mode(&path)?;
         Ok(path)
     }
@@ -70,7 +84,7 @@ impl Config {
         match self.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
             Some(key) => Ok(key.to_string()),
             None => bail!(
-                "no API key set — run `javinfo login` or set {ENV_API_KEY}"
+                "no API key set — run `javinfo login` or export {ENV_API_KEY} (get a key at https://app.javinfo.dev)"
             ),
         }
     }
@@ -90,8 +104,12 @@ impl Config {
 fn set_private_mode(path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let perms = fs::Permissions::from_mode(0o600);
-    fs::set_permissions(path, perms)
-        .with_context(|| format!("chmod 0600 {}", path.display()))?;
+    fs::set_permissions(path, perms).with_context(|| {
+        format!(
+            "could not set private permissions (0600) on {}",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 

@@ -14,7 +14,8 @@ use crate::serve::state::AppState;
 use crate::util::http::build_client;
 use crate::util::net::lan_ip;
 
-const DEFAULT_PROVIDER: &str = "missav";
+/// `open` always pins missav — only that provider returns HLS for local re-stream.
+const OPEN_PROVIDER: &str = "missav";
 
 pub async fn run(args: ServeArgs) -> Result<()> {
     runtime::require_unix_control()?;
@@ -43,7 +44,7 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
 
     let code = args.code.trim();
     if code.is_empty() {
-        bail!("code cannot be empty");
+        bail!("no DVD code given — example: `javinfo open SSIS-001`");
     }
 
     // Bare `--with` (no player name): list configured clients and exit.
@@ -55,22 +56,16 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
         return Ok(());
     }
 
-    let provider = args
-        .provider
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_PROVIDER);
-
     // Resolve via API first so failures never surface inside the player.
     let client = JavinfoClient::from_config()?;
-    info!(code, provider, "resolve movie for session");
-    let resp = client.movie(code, provider).await?;
+    info!(code, provider = OPEN_PROVIDER, "resolve movie for session");
+    let resp = client.movie(code, Some(OPEN_PROVIDER)).await?;
 
-    let result = resp
-        .result
-        .as_ref()
-        .ok_or_else(|| color_eyre::eyre::eyre!("empty result for `{code}`"))?;
+    let result = resp.result.as_ref().ok_or_else(|| {
+        color_eyre::eyre::eyre!(
+            "API returned no details for `{code}` (missav matched but result was empty)"
+        )
+    })?;
 
     let streams = result
         .extra
@@ -78,18 +73,20 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
         .and_then(|e| e.streams.as_ref())
         .ok_or_else(|| {
             color_eyre::eyre::eyre!(
-                "missing result.extra.streams — pin missav or check the code"
+                "no HLS streams for `{code}` on missav — try another code or `javinfo movie {code}` for metadata"
             )
         })?;
 
     if streams.master.trim().is_empty() {
-        bail!("empty master stream URL");
+        bail!("stream list for `{code}` has an empty master URL — try again or another code");
     }
 
     let paths = RuntimePaths::resolve()?;
     if !control::daemon_alive(&paths).await {
         if args.no_start {
-            bail!("serve daemon is not running (start with `javinfo serve` or omit --no-start)");
+            bail!(
+                "serve daemon is not running — start it with `javinfo serve`, or drop `--no-start` so open can start it"
+            );
         }
         info!("daemon not running; starting");
         control::ensure_daemon(
@@ -113,7 +110,7 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
         dvd_id: dvd_id.clone(),
         title: title.clone(),
         jacket_url: jacket_url.clone(),
-        provider: Some(provider.to_string()),
+        provider: Some(OPEN_PROVIDER.to_string()),
         master: streams.master.clone(),
         variants: streams.variants.clone(),
         max_height: args.max_height,
@@ -175,7 +172,7 @@ async fn run_start(port: u16, bind: &str, max_height: u32) -> Result<()> {
 async fn run_status() -> Result<()> {
     let paths = RuntimePaths::resolve()?;
     if !control::daemon_alive(&paths).await {
-        bail!("serve daemon is not running");
+        bail!("serve daemon is not running — start with `javinfo serve` or `javinfo serve start`");
     }
     let st = control::rpc_status(&paths.sock).await?;
     println!("pid       {}", st.pid);
@@ -218,7 +215,7 @@ async fn run_daemon(port: u16, bind: String, max_height: u32, background_worker:
     // If another daemon is healthy, refuse to double-bind.
     if control::daemon_alive(&paths).await {
         bail!(
-            "serve daemon already running (pid file {})",
+            "serve daemon is already running — stop it with `javinfo serve stop` (pid file {})",
             paths.pid.display()
         );
     }
@@ -231,7 +228,11 @@ async fn run_daemon(port: u16, bind: String, max_height: u32, background_worker:
     let addr = format!("{bind}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
-        .wrap_err_with(|| format!("failed to bind {addr}"))?;
+        .wrap_err_with(|| {
+            format!(
+                "could not listen on {addr} — is the port free, or is another serve still running?"
+            )
+        })?;
 
     let started_at_unix = runtime::unix_now();
     control::write_runtime_files(&paths, port, &bind, max_height, started_at_unix)?;
@@ -278,7 +279,7 @@ async fn run_daemon(port: u16, bind: String, max_height: u32, background_worker:
         }
     });
 
-    let result = serve.await.wrap_err("server error");
+    let result = serve.await.wrap_err("serve HTTP server stopped unexpectedly");
 
     let _ = shutdown_tx.send(true);
     let _ = control_handle.await;

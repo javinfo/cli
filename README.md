@@ -131,15 +131,16 @@ Requests send the key as the `x-javinfo-key` header.
 
 ### `movie`
 
-Look up a title via `/movie`, **pinned to `missav` by default** (HLS streams).
+Look up a title via `/movie`. **No provider pin by default** (API waterfall). Optionally restrict with `--providers`.
 
 ```bash
 javinfo movie EBOD-391
 javinfo movie SSIS-001 --json
-javinfo movie EBOD-391 --provider missav
+javinfo movie EBOD-391 --providers missav
+javinfo movie CAWD-001 --providers fanza,missav
 ```
 
-Human output:
+Human output (streams only when the answering provider has them, e.g. missav):
 
 ```text
 EBOD-391  source=missav  …

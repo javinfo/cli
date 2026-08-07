@@ -12,20 +12,54 @@ use color_eyre::eyre::Result;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    color_eyre::install()?;
+async fn main() {
     let cli = Cli::parse();
+    install_error_hooks(cli.verbose);
     init_tracing(cli.verbose);
 
-    match cli.command {
-        Commands::Login(args) => commands::login::run(args)?,
-        Commands::Movie(args) => commands::movie::run(args).await?,
-        Commands::Serve(args) => commands::serve::run(args).await?,
-        Commands::Open(args) => commands::open::run(args).await?,
-        Commands::Status(args) => commands::status::run(args).await?,
+    if let Err(err) = dispatch(cli.command).await {
+        report_error(&err, cli.verbose);
+        std::process::exit(1);
+    }
+}
+
+async fn dispatch(command: Commands) -> Result<()> {
+    match command {
+        Commands::Login(args) => commands::login::run(args),
+        Commands::Movie(args) => commands::movie::run(args).await,
+        Commands::Serve(args) => commands::serve::run(args).await,
+        Commands::Open(args) => commands::open::run(args).await,
+        Commands::Status(args) => commands::status::run(args).await,
+    }
+}
+
+/// Quiet hooks by default; location / env section only when debugging.
+fn install_error_hooks(verbose: u8) {
+    let debug = verbose > 0 || std::env::var_os("RUST_BACKTRACE").is_some();
+    // Panic reports can still use color-eyre; recoverable CLI errors are printed
+    // by `report_error` so users never see Location/Backtrace spam by default.
+    let _ = color_eyre::config::HookBuilder::default()
+        .display_env_section(debug)
+        .display_location_section(debug)
+        .install();
+}
+
+/// User-facing errors: one short line. Developer mode (`-v` / RUST_BACKTRACE): full report.
+fn report_error(err: &color_eyre::Report, verbose: u8) {
+    let debug = verbose > 0 || std::env::var_os("RUST_BACKTRACE").is_some();
+    if debug {
+        // `:?` uses color-eyre's rich formatter (location, chain, hints).
+        eprintln!("{err:?}");
+        return;
     }
 
-    Ok(())
+    let mut chain = err.chain();
+    if let Some(head) = chain.next() {
+        eprintln!("error: {head}");
+    }
+    for cause in chain {
+        eprintln!("  caused by: {cause}");
+    }
 }
 
 fn init_tracing(verbose: u8) {

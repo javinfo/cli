@@ -26,7 +26,7 @@ pub fn run(args: LoginArgs) -> Result<()> {
 
     let key = key.trim().to_string();
     if key.is_empty() {
-        bail!("API key cannot be empty");
+        bail!("API key cannot be empty — paste a key from https://app.javinfo.dev");
     }
     if !key.starts_with("jvi_") {
         eprintln!("warning: keys from app.javinfo.dev usually start with `jvi_`");

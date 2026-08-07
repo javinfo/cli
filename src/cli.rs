@@ -28,7 +28,7 @@ pub enum Commands {
 
     /// Look up a title by DVD code via api.javinfo.dev.
     ///
-    /// Defaults to provider `missav` (HLS streams in `result.extra.streams`).
+    /// Uses the API provider waterfall by default. Pin with `--providers`.
     Movie(MovieArgs),
 
     /// LAN HLS re-stream daemon (session tokens).
@@ -69,11 +69,13 @@ pub struct MovieArgs {
     /// DVD / product code (e.g. EBOD-391, SSIS-001).
     pub code: String,
 
-    /// Provider pin (default: missav for streams).
-    #[arg(long, default_value = "missav")]
-    pub provider: Option<String>,
+    /// Restrict providers (comma-separated), e.g. `missav` or `fanza,missav`.
+    ///
+    /// Omitted = API default waterfall (fanza → dmm → missav → …).
+    #[arg(long = "providers", value_name = "LIST")]
+    pub providers: Option<String>,
 
-    /// Print full JSON response instead of human stream list.
+    /// Print full JSON response instead of human summary.
     #[arg(long)]
     pub json: bool,
 }
@@ -123,10 +125,6 @@ pub enum ServeCommand {
 pub struct OpenArgs {
     /// DVD / product code (e.g. EBOD-391).
     pub code: String,
-
-    /// Provider pin (default: missav).
-    #[arg(long, default_value = "missav")]
-    pub provider: Option<String>,
 
     /// Prefer variants with height ≤ this (session override).
     #[arg(long)]

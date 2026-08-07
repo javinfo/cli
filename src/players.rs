@@ -62,7 +62,7 @@ pub fn resolve(players: &BTreeMap<String, String>, name: &str) -> Result<PathBuf
         if p.is_file() {
             return Ok(p);
         }
-        bail!("player binary not found: {name}");
+        bail!("no player binary at `{name}` — check the path");
     }
 
     let key = name.to_ascii_lowercase();
@@ -90,7 +90,7 @@ pub fn resolve(players: &BTreeMap<String, String>, name: &str) -> Result<PathBuf
     }
 
     bail!(
-        "player `{name}` not found\n{}",
+        "player `{name}` not found on PATH or in config\n{}",
         format_available(players)
     )
 }
@@ -135,8 +135,12 @@ pub fn launch(exe: &Path, url: &str) -> Result<()> {
         }
     }
 
-    cmd.spawn()
-        .with_context(|| format!("launch player {}", exe.display()))?;
+    cmd.spawn().with_context(|| {
+        format!(
+            "could not start player at {} — is it installed and executable?",
+            exe.display()
+        )
+    })?;
     Ok(())
 }
 

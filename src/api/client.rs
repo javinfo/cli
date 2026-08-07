@@ -24,7 +24,9 @@ pub struct JavinfoClient {
 #[derive(Debug, Serialize)]
 struct MovieRequest<'a> {
     q: &'a str,
-    providers: &'a str,
+    /// Omitted → API default provider waterfall.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    providers: Option<&'a str>,
 }
 
 impl JavinfoClient {
@@ -57,9 +59,18 @@ impl JavinfoClient {
         Ok(Self::new(base, key)?)
     }
 
-    /// `POST /movie` with pinned providers (e.g. `"missav"`).
-    pub async fn movie(&self, q: &str, providers: &str) -> Result<MovieResponse, ApiError> {
+    /// `POST /movie`. `providers` is optional (e.g. `"missav"` or `"fanza,missav"`).
+    ///
+    /// When `None`, the body omits `providers` so the API uses its default waterfall.
+    pub async fn movie(
+        &self,
+        q: &str,
+        providers: Option<&str>,
+    ) -> Result<MovieResponse, ApiError> {
         let url = format!("{}/movie", self.base_url);
+        let providers = providers
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let res = self
             .http
             .post(&url)
@@ -80,7 +91,7 @@ impl JavinfoClient {
             return res
                 .json::<MovieResponse>()
                 .await
-                .map_err(|e| ApiError::Decode(e.to_string()));
+                .map_err(ApiError::from_decode);
         }
 
         let body = res.json::<ApiErrorBody>().await.ok();
