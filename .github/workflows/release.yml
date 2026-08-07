@@ -1,0 +1,208 @@
+# Build multi-platform binaries and publish a GitHub Release on version tags.
+#
+# Usage:
+#   1. Bump `version` in Cargo.toml (e.g. 0.1.0)
+#   2. Commit, then: git tag v0.1.0 && git push origin v0.1.0
+#   3. This workflow builds assets and creates the release
+#
+# Asset names (for a future install.sh):
+#   javinfo-<version>-<rust-target>.tar.gz   (Unix)
+#   javinfo-<version>-<rust-target>.zip      (Windows)
+#   sha256sums.txt
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Faster, reproducible-ish CI builds for pure Rust + aws-lc
+  CARGO_INCREMENTAL: "0"
+  # reqwest/rustls → aws-lc-sys: allow prebuilt NASM objects on Windows CI
+  # when the assembler is missing (avoids flaky Windows release builds).
+  AWS_LC_SYS_PREBUILT_NASM: "1"
+
+jobs:
+  # Fail fast if tag does not match Cargo.toml version.
+  version:
+    name: Check version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag must match Cargo.toml version
+        id: meta
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          case "$TAG" in
+            v*) VERSION="${TAG#v}" ;;
+            *)
+              echo "Tag must look like v0.1.0, got: $TAG" >&2
+              exit 1
+              ;;
+          esac
+          CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$CARGO_VERSION" ]; then
+            echo "Could not read version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "$VERSION" != "$CARGO_VERSION" ]; then
+            echo "Tag version ($VERSION) != Cargo.toml version ($CARGO_VERSION)" >&2
+            echo "Bump Cargo.toml and retag." >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Releasing javinfo $VERSION ($TAG)"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native hosts only — aws-lc-sys (via rustls/reqwest) is painful to cross-compile.
+          # Intel macOS (x86_64-apple-darwin) omitted: macos-13 runners are retired; paid
+          # Intel labels only. Re-add later if needed.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+          shared-key: release
+
+      - name: Install NASM (Windows / aws-lc)
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/javinfo"
+          test -x "$BIN"
+          STAGE="$(mktemp -d)"
+          cp "$BIN" "${STAGE}/javinfo"
+          ARCHIVE="javinfo-${VERSION}-${TARGET}.tar.gz"
+          tar -C "$STAGE" -czf "$ARCHIVE" javinfo
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+          ls -lh "$ARCHIVE"
+
+      - name: Package (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "target/$env:TARGET/release/javinfo.exe"
+          if (-not (Test-Path $bin)) { throw "missing binary: $bin" }
+          $stage = Join-Path $env:RUNNER_TEMP "javinfo-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $bin (Join-Path $stage "javinfo.exe")
+          $archive = "javinfo-$env:VERSION-$env:TARGET.zip"
+          if (Test-Path $archive) { Remove-Item $archive }
+          Compress-Archive -Path (Join-Path $stage "javinfo.exe") -DestinationPath $archive
+          "ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-Item $archive | Format-List Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: javinfo-${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Collect assets + checksums
+        working-directory: artifacts
+        run: |
+          set -euo pipefail
+          ls -lah
+          # One checksum file for install.sh / manual verify
+          sha256sum javinfo-* > sha256sums.txt
+          cat sha256sums.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: javinfo ${{ needs.version.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            Prebuilt `javinfo` binaries for **${{ needs.version.outputs.version }}**.
+
+            ### Install (manual)
+
+            1. Download the archive for your platform below.
+            2. Extract the `javinfo` binary.
+            3. Move it onto your `PATH` (e.g. `~/.local/bin`).
+
+            ```bash
+            # Linux x86_64 example
+            mkdir -p ~/.local/bin
+            curl -fsSL \
+              "https://github.com/${{ github.repository }}/releases/download/${{ needs.version.outputs.tag }}/javinfo-${{ needs.version.outputs.version }}-x86_64-unknown-linux-gnu.tar.gz" \
+              | tar -xz -C ~/.local/bin
+            chmod +x ~/.local/bin/javinfo
+            javinfo --version
+            ```
+
+            Verify downloads against `sha256sums.txt`.
+
+            A one-line installer (`curl -fsSL https://javinfo.dev/install.sh | sh`) will be added later.
+          files: |
+            artifacts/javinfo-*
+            artifacts/sha256sums.txt

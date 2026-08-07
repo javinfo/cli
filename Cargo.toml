@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 description = "javinfo CLI — search, streams, and local tools"
 license = "MIT"
+repository = "https://github.com/javinfo/cli"
+homepage = "https://javinfo.dev"
+readme = "README.md"
+keywords = ["javinfo", "cli", "hls"]
+categories = ["command-line-utilities"]
 
 [[bin]]
 name = "javinfo"

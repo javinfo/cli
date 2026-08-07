@@ -148,6 +148,19 @@ src/
 - Do not hardcode or commit API keys, tokens, or private stream URLs into the repo.
 - Do not expand scope into unrelated monorepo packages (`../core`, `../web`, etc.) unless the user asks.
 
+## Releases / distribution
+
+- **Primary ship path:** GitHub Releases with prebuilt binaries (not crates.io unless asked).
+- Workflow: [`.github/workflows/release.yml`](.github/workflows/release.yml) — triggers on tags `v*`.
+- Tag **must** match `Cargo.toml` `version` (tag `v0.1.0` ↔ version `0.1.0`); the job fails otherwise.
+- Assets: `javinfo-<version>-<rust-target>.tar.gz` (Unix) / `.zip` (Windows) + `sha256sums.txt`.
+- Targets (native runners only; aws-lc-sys): Linux gnu x86_64 + arm64, macOS arm64, Windows msvc x86_64.
+- No Intel macOS prebuild (`macos-13` retired; paid Intel runners only) — source build there.
+- Windows CI: NASM via `ilammy/setup-nasm` + `AWS_LC_SYS_PREBUILT_NASM=1` for aws-lc-sys.
+- Release profile already LTO + strip — do not weaken for “smaller CI time” without an explicit ask.
+- Planned (not in this repo yet): `https://javinfo.dev/install.sh` that downloads the matching asset.
+- Do not bake API keys or private stream URLs into release artifacts.
+
 ## Sibling javinfo repos (context only)
 
 Parent monorepo-style layout under `~/Work/javinfo/`:

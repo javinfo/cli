@@ -6,38 +6,66 @@ Docs: [docs.javinfo.dev](https://docs.javinfo.dev) · API: `https://api.javinfo.
 
 AI / coding agents: see [AGENTS.md](AGENTS.md) (`CLAUDE.md` links to the same file).
 
-## Requirements
+## Install
 
-- Rust stable (1.85+ recommended; built with 1.97)
+### Prebuilt binaries (recommended)
+
+GitHub Releases ship stripped release builds for common platforms:
+
+| Platform | Archive |
+|----------|---------|
+| Linux x86_64 | `javinfo-<ver>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux arm64 | `javinfo-<ver>-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS Apple Silicon | `javinfo-<ver>-aarch64-apple-darwin.tar.gz` |
+| Windows x86_64 | `javinfo-<ver>-x86_64-pc-windows-msvc.zip` |
+
+macOS Intel is not shipped as a prebuilt (GitHub retired free Intel runners). Build from source there.
+
+Browse [Releases](https://github.com/javinfo/cli/releases). Each release includes `sha256sums.txt`.
+
+```bash
+# Linux x86_64 example (replace VERSION)
+VERSION=0.1.0
+mkdir -p ~/.local/bin
+curl -fsSL \
+  "https://github.com/javinfo/cli/releases/download/v${VERSION}/javinfo-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+  | tar -xz -C ~/.local/bin
+chmod +x ~/.local/bin/javinfo
+javinfo --version
+```
+
+Ensure `~/.local/bin` is on your `PATH`.
+
+> **Coming soon:** `curl -fsSL https://javinfo.dev/install.sh | sh` will pick the right asset for you.
+
+### From source
+
+Requires Rust stable (1.85+ recommended; built with 1.97):
 
 ```bash
 # if needed
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-```
 
-## Build
-
-```bash
 cargo build --release
 # binary: target/release/javinfo
-```
 
-### Install on `$PATH`
-
-```bash
-# installs to ~/.cargo/bin/javinfo (re-run with --force to update)
+# install onto PATH (~/.cargo/bin/javinfo; re-run with --force to update)
 cargo install --path . --force
 ```
 
-Ensure Cargo’s bin dir is on your `PATH`:
+Ensure Cargo’s bin dir is on your `PATH` (`export PATH="$HOME/.cargo/bin:$PATH"` or `source "$HOME/.cargo/env"`). Without installing, run `./target/release/javinfo …` or `cargo run --release -- …`.
+
+### Release process (maintainers)
+
+1. Bump `version` in `Cargo.toml` (must match the git tag without the `v` prefix).
+2. Commit, then tag and push:
 
 ```bash
-# usually already set if you used rustup; otherwise:
-export PATH="$HOME/.cargo/bin:$PATH"
-# or: source "$HOME/.cargo/env"
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
-Then `javinfo --version` should work from any directory. Without installing, run the release binary directly: `./target/release/javinfo …` or `cargo run --release -- …`.
+3. The [Release](.github/workflows/release.yml) workflow builds multi-platform binaries and publishes the GitHub Release.
 
 ## Auth
 
