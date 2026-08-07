@@ -71,26 +71,43 @@ variant  https://surrit.com/…/1280x720/video.m3u8
 
 Save API key to local config (see Auth above).
 
-### `serve`
+### `serve` / `open`
 
-LAN HLS re-stream proxy for missav/surrit (still resolves streams by scraping for now). Injects Referer + browser UA, picks a height-capped variant, and rewrites `.jpeg` segments to `.ts` for ffmpeg-based players.
+LAN HLS re-stream **daemon** with **opaque session tokens**. Resolve goes through the javinfo API (`missav` streams); the proxy injects Referer + browser UA, picks a height-capped variant, and rewrites `.jpeg` segments to `.ts` for ffmpeg-based players.
 
 ```bash
-cargo run -- serve
-PORT=8787 MAX_HEIGHT=1080 cargo run -- serve
+# One-shot: auto-starts the daemon if needed, prints a play URL
+javinfo open EBOD-391
+javinfo serve open EBOD-391 --ttl 2          # optional TTL (hours)
+javinfo open EBOD-391 --json                 # machine-readable
+
+# Daemon lifecycle
+javinfo serve                # foreground (logs to terminal)
+javinfo serve --daemon       # or: javinfo serve start
+javinfo serve status
+javinfo serve stop
 ```
 
-Then open in VLC / mpv:
+Example `open` output:
 
 ```text
-http://<lan-ip>:8787/<code>/index.m3u8
+EBOD-391  …
+play   http://<lan-ip>:8787/s/<token>/index.m3u8
+meta   http://<lan-ip>:8787/s/<token>/meta.json
+poster https://…
 ```
+
+Paste the `play` URL into VLC / mpv. Sessions do not expire by default; pass `--ttl <hours>` to override. Codes are no longer accepted in the HTTP path — only tokens issued by `open`.
 
 | Flag | Env | Default |
 |------|-----|---------|
 | `--port` / `-p` | `PORT` | `8787` |
 | `--max-height` | `MAX_HEIGHT` | `480` |
 | `--bind` | — | `0.0.0.0` |
+| `--ttl` (`open`) | — | none (no expiry) |
+| `--no-start` (`open`) | — | auto-start daemon |
+
+Runtime files (socket / pid / log): `$XDG_RUNTIME_DIR/javinfo/` (fallback `/tmp/javinfo-$UID/`).
 
 Global: `-v` / `-vv` for debug/trace logs (`RUST_LOG` also works).
 

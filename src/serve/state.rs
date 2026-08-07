@@ -1,22 +1,27 @@
-use reqwest::Client;
-use std::collections::HashMap;
 use std::sync::Arc;
+
+use reqwest::Client;
 use tokio::sync::RwLock;
+
+use super::session::SessionStore;
 
 #[derive(Clone)]
 pub struct AppState {
     pub client: Client,
-    pub max_height: u32,
-    /// code → variant playlist base directory (for rebuilding segment URLs).
-    pub bases: Arc<RwLock<HashMap<String, String>>>,
+    pub default_max_height: u32,
+    pub port: u16,
+    pub bind: String,
+    pub sessions: Arc<RwLock<SessionStore>>,
 }
 
 impl AppState {
-    pub fn new(client: Client, max_height: u32) -> Self {
+    pub fn new(client: Client, default_max_height: u32, port: u16, bind: String) -> Self {
         Self {
             client,
-            max_height,
-            bases: Arc::new(RwLock::new(HashMap::new())),
+            default_max_height,
+            port,
+            bind,
+            sessions: Arc::new(RwLock::new(SessionStore::default())),
         }
     }
 }
