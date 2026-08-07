@@ -41,11 +41,11 @@ pub fn pick_variant(master_url: &str, master_text: &str, max_h: u32) -> String {
 
     let mut fit: Vec<_> = variants.iter().filter(|(h, _)| *h <= max_h).collect();
     if !fit.is_empty() {
-        fit.sort_by(|a, b| b.0.cmp(&a.0));
+        fit.sort_by_key(|b| std::cmp::Reverse(b.0));
         return fit[0].1.clone();
     }
 
-    variants.sort_by(|a, b| a.0.cmp(&b.0));
+    variants.sort_by_key(|a| a.0);
     variants[0].1.clone()
 }
 

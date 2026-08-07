@@ -4,6 +4,8 @@ Production-oriented Rust CLI for [javinfo](https://javinfo.dev) — API client p
 
 Docs: [docs.javinfo.dev](https://docs.javinfo.dev) · API: `https://api.javinfo.dev`
 
+AI / coding agents: see [AGENTS.md](AGENTS.md) (`CLAUDE.md` links to the same file).
+
 ## Requirements
 
 - Rust stable (1.85+ recommended; built with 1.97)
@@ -36,6 +38,7 @@ Config is stored at **`~/.config/javinfo/config.toml`** (or `$XDG_CONFIG_HOME/ja
 
 ```toml
 api_key = "jvi_..."
+# base_url = "https://api.javinfo.dev"   # optional override
 
 [players]
 vlc = "/usr/bin/vlc"
@@ -130,9 +133,11 @@ src/
   config.rs         # ~/.config/javinfo
   players.rs        # detect/launch vlc, mpv, …
   api/              # api.javinfo.dev client
-  commands/         # login, movie, serve
+  commands/         # login, movie, open, serve
   serve/            # HLS proxy domain logic
   util/             # shared helpers
 ```
 
 Add a future command by: new file under `commands/`, new `Commands` variant in `cli.rs`, dispatch arm in `main.rs`.
+
+Agent-oriented architecture notes and conventions: [AGENTS.md](AGENTS.md).

@@ -147,10 +147,10 @@ fn getrandom_fill(buf: &mut [u8]) {
     {
         use std::fs::File;
         use std::io::Read;
-        if let Ok(mut f) = File::open("/dev/urandom") {
-            if f.read_exact(buf).is_ok() {
-                return;
-            }
+        if let Ok(mut f) = File::open("/dev/urandom")
+            && f.read_exact(buf).is_ok()
+        {
+            return;
         }
     }
     // Fallback: mix time + address (should be rare).

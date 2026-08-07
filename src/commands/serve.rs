@@ -47,12 +47,12 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
     }
 
     // Bare `--with` (no player name): list configured clients and exit.
-    if let Some(ref name) = args.with_player {
-        if name.trim().is_empty() {
-            let cfg = Config::load().unwrap_or_default();
-            println!("{}", players::format_available(&cfg.players));
-            return Ok(());
-        }
+    if let Some(ref name) = args.with_player
+        && name.trim().is_empty()
+    {
+        let cfg = Config::load().unwrap_or_default();
+        println!("{}", players::format_available(&cfg.players));
+        return Ok(());
     }
 
     let provider = args

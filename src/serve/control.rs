@@ -176,19 +176,23 @@ async fn handle_client(
             variants,
             max_height,
             ttl_hours,
-        } => handle_open(
-            &state,
-            code,
-            dvd_id,
-            title,
-            jacket_url,
-            provider,
-            master,
-            variants,
-            max_height,
-            ttl_hours,
-        )
-        .await,
+        } => {
+            handle_open(
+                &state,
+                OpenParams {
+                    code,
+                    dvd_id,
+                    title,
+                    jacket_url,
+                    provider,
+                    master,
+                    variants,
+                    max_height,
+                    ttl_hours,
+                },
+            )
+            .await
+        }
         ControlRequest::Status => {
             ControlResponse::Status(status_response(&state, started_at_unix))
         }
@@ -204,8 +208,7 @@ async fn handle_client(
     Ok(())
 }
 
-async fn handle_open(
-    state: &AppState,
+struct OpenParams {
     code: String,
     dvd_id: Option<String>,
     title: Option<String>,
@@ -215,44 +218,46 @@ async fn handle_open(
     variants: Vec<String>,
     max_height: Option<u32>,
     ttl_hours: Option<u64>,
-) -> ControlResponse {
-    if code.trim().is_empty() {
+}
+
+async fn handle_open(state: &AppState, p: OpenParams) -> ControlResponse {
+    if p.code.trim().is_empty() {
         return ControlResponse::Err {
             error: "code cannot be empty".into(),
         };
     }
-    if master.trim().is_empty() {
+    if p.master.trim().is_empty() {
         return ControlResponse::Err {
             error: "master stream URL required".into(),
         };
     }
 
-    let max_height = max_height.unwrap_or(state.default_max_height);
+    let max_height = p.max_height.unwrap_or(state.default_max_height);
     let token = session::new_token();
     let session = Session {
         token: token.clone(),
-        code: code.clone(),
-        dvd_id,
-        title,
-        jacket_url,
-        provider,
-        master,
-        variants,
+        code: p.code.clone(),
+        dvd_id: p.dvd_id,
+        title: p.title,
+        jacket_url: p.jacket_url,
+        provider: p.provider,
+        master: p.master,
+        variants: p.variants,
         max_height,
         base: None,
         created_at: std::time::Instant::now(),
-        expires_at: session::ttl_from_hours(ttl_hours),
+        expires_at: session::ttl_from_hours(p.ttl_hours),
     };
 
     let meta = session.meta();
     state.sessions.write().await.insert(session);
 
     let host = lan_ip();
-    let playlist = session::playlist_filename(&code);
+    let playlist = session::playlist_filename(&p.code);
     let play_url = format!("http://{host}:{}/s/{token}/{playlist}", state.port);
     let meta_url = format!("http://{host}:{}/s/{token}/meta.json", state.port);
 
-    info!(%code, token = %&token[..8.min(token.len())], "session opened");
+    info!(code = %p.code, token = %&token[..8.min(token.len())], "session opened");
 
     ControlResponse::Open(OpenResponse {
         token,
@@ -337,10 +342,10 @@ pub async fn daemon_alive(paths: &RuntimePaths) -> bool {
         Ok(Ok(_)) => true,
         _ => {
             // Stale socket / dead process
-            if let Some(pid) = runtime::read_pid(&paths.pid) {
-                if !runtime::pid_alive(pid) {
-                    paths.cleanup_stale();
-                }
+            if let Some(pid) = runtime::read_pid(&paths.pid)
+                && !runtime::pid_alive(pid)
+            {
+                paths.cleanup_stale();
             }
             false
         }
