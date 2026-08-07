@@ -248,7 +248,8 @@ async fn handle_open(
     state.sessions.write().await.insert(session);
 
     let host = lan_ip();
-    let play_url = format!("http://{host}:{}/s/{token}/index.m3u8", state.port);
+    let playlist = session::playlist_filename(&code);
+    let play_url = format!("http://{host}:{}/s/{token}/{playlist}", state.port);
     let meta_url = format!("http://{host}:{}/s/{token}/meta.json", state.port);
 
     info!(%code, token = %&token[..8.min(token.len())], "session opened");
@@ -448,7 +449,7 @@ mod tests {
     fn control_response_roundtrip() {
         let open = ControlResponse::Open(OpenResponse {
             token: "a".repeat(32),
-            play_url: "http://x/s/t/index.m3u8".into(),
+            play_url: "http://x/s/t/EBOD-391.m3u8".into(),
             meta_url: "http://x/s/t/meta.json".into(),
             meta: SessionMeta {
                 code: "EBOD-391".into(),

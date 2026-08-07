@@ -48,6 +48,10 @@ pub struct LoginArgs {
     /// API key (`jvi_…`). If omitted, prompt (or use `JAVINFO_API_KEY`).
     #[arg(long = "api-key", env = "JAVINFO_API_KEY")]
     pub api_key: Option<String>,
+
+    /// Skip scanning PATH for video clients (vlc, mpv, …).
+    #[arg(long)]
+    pub no_scan_players: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -129,6 +133,18 @@ pub struct OpenArgs {
     /// Print session JSON instead of human text.
     #[arg(long)]
     pub json: bool,
+
+    /// Launch a local video client with the play URL (e.g. vlc, mpv).
+    ///
+    /// Paths are taken from `[players]` in config (filled by `javinfo login`).
+    /// Pass bare `--with` to list available players.
+    #[arg(
+        long = "with",
+        value_name = "PLAYER",
+        num_args = 0..=1,
+        default_missing_value = ""
+    )]
+    pub with_player: Option<String>,
 
     /// Port used when auto-starting the daemon.
     #[arg(short, long, env = "PORT", default_value_t = 8787)]

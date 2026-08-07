@@ -121,6 +121,27 @@ pub fn new_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Safe playlist basename for play URLs / Content-Disposition (`{code}.m3u8`).
+/// Players such as VLC use the last path segment as the media title.
+pub fn playlist_filename(code: &str) -> String {
+    let slug: String = code
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches(['.', '_', '-']);
+    if slug.is_empty() {
+        "stream.m3u8".into()
+    } else {
+        format!("{slug}.m3u8")
+    }
+}
+
 fn getrandom_fill(buf: &mut [u8]) {
     #[cfg(unix)]
     {
@@ -155,6 +176,13 @@ mod tests {
         let t = new_token();
         assert_eq!(t.len(), 32);
         assert!(t.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn playlist_filename_from_code() {
+        assert_eq!(playlist_filename("EBOD-391"), "EBOD-391.m3u8");
+        assert_eq!(playlist_filename("ssis 001"), "ssis_001.m3u8");
+        assert_eq!(playlist_filename("???"), "stream.m3u8");
     }
 
     #[test]

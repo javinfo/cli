@@ -1,5 +1,6 @@
 //! Local config under `$XDG_CONFIG_HOME/javinfo` (fallback `~/.config/javinfo`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -17,6 +18,11 @@ pub struct Config {
     /// Override API base URL (default: https://api.javinfo.dev).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+
+    /// Video clients discovered at `javinfo login` (id → executable path).
+    /// Used by `javinfo open --with <id>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub players: BTreeMap<String, String>,
 }
 
 impl Config {
@@ -102,5 +108,21 @@ mod tests {
     fn parse_minimal_toml() {
         let cfg: Config = toml::from_str(r#"api_key = "jvi_test""#).unwrap();
         assert_eq!(cfg.api_key.as_deref(), Some("jvi_test"));
+        assert!(cfg.players.is_empty());
+    }
+
+    #[test]
+    fn parse_players_table() {
+        let cfg: Config = toml::from_str(
+            r#"
+api_key = "jvi_test"
+[players]
+vlc = "/usr/bin/vlc"
+mpv = "/usr/bin/mpv"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.players.get("vlc").map(String::as_str), Some("/usr/bin/vlc"));
+        assert_eq!(cfg.players.get("mpv").map(String::as_str), Some("/usr/bin/mpv"));
     }
 }

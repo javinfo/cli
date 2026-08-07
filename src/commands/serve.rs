@@ -5,6 +5,8 @@ use tracing::info;
 
 use crate::api::JavinfoClient;
 use crate::cli::{OpenArgs, ServeArgs, ServeCommand};
+use crate::config::Config;
+use crate::players;
 use crate::serve::control::{self, ControlRequest};
 use crate::serve::router;
 use crate::serve::runtime::{self, RuntimePaths};
@@ -42,6 +44,15 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
     let code = args.code.trim();
     if code.is_empty() {
         bail!("code cannot be empty");
+    }
+
+    // Bare `--with` (no player name): list configured clients and exit.
+    if let Some(ref name) = args.with_player {
+        if name.trim().is_empty() {
+            let cfg = Config::load().unwrap_or_default();
+            println!("{}", players::format_available(&cfg.players));
+            return Ok(());
+        }
     }
 
     let provider = args
@@ -113,21 +124,30 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&opened)?);
-        return Ok(());
+    } else {
+        let label = dvd_id.as_deref().unwrap_or(code);
+        match title.as_deref().filter(|t| !t.is_empty()) {
+            Some(t) => println!("{label}  {t}"),
+            None => println!("{label}"),
+        }
+        println!("play   {}", opened.play_url);
+        println!("meta   {}", opened.meta_url);
+        if let Some(poster) = jacket_url.as_deref().filter(|u| !u.is_empty()) {
+            println!("poster {poster}");
+        }
+        if let Some(h) = args.ttl_hours {
+            println!("ttl    {h}h");
+        }
     }
 
-    let label = dvd_id.as_deref().unwrap_or(code);
-    match title.as_deref().filter(|t| !t.is_empty()) {
-        Some(t) => println!("{label}  {t}"),
-        None => println!("{label}"),
-    }
-    println!("play   {}", opened.play_url);
-    println!("meta   {}", opened.meta_url);
-    if let Some(poster) = jacket_url.as_deref().filter(|u| !u.is_empty()) {
-        println!("poster {poster}");
-    }
-    if let Some(h) = args.ttl_hours {
-        println!("ttl    {h}h");
+    if let Some(ref name) = args.with_player {
+        let cfg = Config::load().unwrap_or_default();
+        let exe = players::resolve(&cfg.players, name)?;
+        players::launch(&exe, &opened.play_url)?;
+        if !args.json {
+            println!("with   {} ({})", name, exe.display());
+        }
+        info!(player = %name, path = %exe.display(), "launched player");
     }
 
     Ok(())
@@ -236,7 +256,7 @@ async fn run_daemon(port: u16, bind: String, max_height: u32, background_worker:
 
     let host = lan_ip();
     if !background_worker {
-        println!("serve  http://{host}:{port}/s/{{token}}/index.m3u8");
+        println!("serve  http://{host}:{port}/s/{{token}}/{{code}}.m3u8");
         println!("open   javinfo open <code>");
     }
     info!(

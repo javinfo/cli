@@ -20,9 +20,10 @@ static TOKEN_RE: LazyLock<Regex> =
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/s/{token}/index.m3u8", get(playlist))
         .route("/s/{token}/meta.json", get(meta))
-        .route("/s/{token}/{file}", get(segment))
+        // Playlist (`*.m3u8`) or rewritten segment (`videoN.ts`). Play URLs use
+        // `{code}.m3u8` so players (VLC) show the DVD code instead of `index.m3u8`.
+        .route("/s/{token}/{file}", get(media))
         .route("/", get(root))
         .fallback(fallback)
         .with_state(state)
@@ -62,14 +63,26 @@ async fn meta(State(state): State<AppState>, Path(token): Path<String>) -> Respo
     }
 }
 
-async fn playlist(State(state): State<AppState>, Path(token): Path<String>) -> Response {
+async fn media(
+    State(state): State<AppState>,
+    Path((token, file)): Path<(String, String)>,
+) -> Response {
     if !is_token(&token) {
         return not_found();
     }
+    if file.ends_with(".m3u8") {
+        return playlist(state, token).await;
+    }
+    if SEG_RE.is_match(&file) {
+        return segment(state, token, file).await;
+    }
+    not_found()
+}
 
+async fn playlist(state: AppState, token: String) -> Response {
     info!(token = %short(&token), "PLAYLIST resolving");
     match resolve_playlist(&state, &token).await {
-        Ok((body, variant_url, segs)) => {
+        Ok((body, variant_url, segs, filename)) => {
             info!(
                 token = %short(&token),
                 %variant_url,
@@ -79,6 +92,11 @@ async fn playlist(State(state): State<AppState>, Path(token): Path<String>) -> R
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                // Helps clients that prefer Content-Disposition over the URL path.
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("inline; filename=\"{filename}\""),
+                )
                 .body(Body::from(body))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
@@ -102,13 +120,17 @@ enum PlaylistError {
 async fn resolve_playlist(
     state: &AppState,
     token: &str,
-) -> Result<(String, String, usize), PlaylistError> {
-    let (master, max_height) = {
+) -> Result<(String, String, usize, String), PlaylistError> {
+    let (master, max_height, filename) = {
         let store = state.sessions.read().await;
         let Some(s) = store.get(token) else {
             return Err(PlaylistError::NotFound);
         };
-        (s.master.clone(), s.max_height)
+        (
+            s.master.clone(),
+            s.max_height,
+            crate::serve::session::playlist_filename(&s.code),
+        )
     };
 
     let master_txt = fetch_text(&state.client, &master)
@@ -130,17 +152,10 @@ async fn resolve_playlist(
 
     let body = rewrite_segment_names(&variant_txt);
     let segs = count_ts_segments(&body);
-    Ok((body, variant_url, segs))
+    Ok((body, variant_url, segs, filename))
 }
 
-async fn segment(
-    State(state): State<AppState>,
-    Path((token, file)): Path<(String, String)>,
-) -> Response {
-    if !is_token(&token) || !SEG_RE.is_match(&file) {
-        return not_found();
-    }
-
+async fn segment(state: AppState, token: String, file: String) -> Response {
     let base = {
         let store = state.sessions.read().await;
         store.get(&token).and_then(|s| s.base.clone())
@@ -150,7 +165,7 @@ async fn segment(
         info!(token = %short(&token), file = %file, "409 no playlist loaded");
         return (
             StatusCode::CONFLICT,
-            "load /s/<token>/index.m3u8 first",
+            "load the playlist URL first",
         )
             .into_response();
     };
@@ -186,14 +201,14 @@ async fn segment(
 async fn fallback() -> impl IntoResponse {
     (
         StatusCode::NOT_FOUND,
-        "usage: /s/<token>/index.m3u8  (create a session with `javinfo open <code>`)\n",
+        "usage: /s/<token>/<code>.m3u8  (create a session with `javinfo open <code>`)\n",
     )
 }
 
 fn not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
-        "usage: /s/<token>/index.m3u8  (create a session with `javinfo open <code>`)\n",
+        "usage: /s/<token>/<code>.m3u8  (create a session with `javinfo open <code>`)\n",
     )
         .into_response()
 }

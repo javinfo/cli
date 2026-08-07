@@ -36,7 +36,13 @@ Config is stored at **`~/.config/javinfo/config.toml`** (or `$XDG_CONFIG_HOME/ja
 
 ```toml
 api_key = "jvi_..."
+
+[players]
+vlc = "/usr/bin/vlc"
+mpv = "/usr/bin/mpv"
 ```
+
+`javinfo login` also scans `PATH` for video clients (`vlc`, `mpv`, `ffplay`, `iina`, `celluloid`, `smplayer`) and writes absolute paths under `[players]`. Use `--no-scan-players` to leave that table unchanged.
 
 Key resolution order:
 
@@ -69,7 +75,7 @@ variant  https://surrit.com/…/1280x720/video.m3u8
 
 ### `login`
 
-Save API key to local config (see Auth above).
+Save API key to local config and scan `PATH` for video clients (see Auth above).
 
 ### `serve` / `open`
 
@@ -78,6 +84,8 @@ LAN HLS re-stream **daemon** with **opaque session tokens**. Resolve goes throug
 ```bash
 # One-shot: auto-starts the daemon if needed, prints a play URL
 javinfo open EBOD-391
+javinfo open EBOD-391 --with vlc             # launch configured player
+javinfo open EBOD-391 --with mpv
 javinfo serve open EBOD-391 --ttl 2          # optional TTL (hours)
 javinfo open EBOD-391 --json                 # machine-readable
 
@@ -92,12 +100,13 @@ Example `open` output:
 
 ```text
 EBOD-391  …
-play   http://<lan-ip>:8787/s/<token>/index.m3u8
+play   http://<lan-ip>:8787/s/<token>/EBOD-391.m3u8
 meta   http://<lan-ip>:8787/s/<token>/meta.json
 poster https://…
+with   vlc (/usr/bin/vlc)
 ```
 
-Paste the `play` URL into VLC / mpv. Sessions do not expire by default; pass `--ttl <hours>` to override. Codes are no longer accepted in the HTTP path — only tokens issued by `open`.
+`--with` uses paths from `[players]` in config (filled by `login`); falls back to `PATH` if the entry is missing/stale. You can also pass an absolute binary path. The playlist path ends with `{code}.m3u8` so players show the DVD code as the media title. Sessions do not expire by default; pass `--ttl <hours>` to override. Codes are no longer accepted as auth — only tokens issued by `open`.
 
 | Flag | Env | Default |
 |------|-----|---------|
@@ -105,6 +114,7 @@ Paste the `play` URL into VLC / mpv. Sessions do not expire by default; pass `--
 | `--max-height` | `MAX_HEIGHT` | `480` |
 | `--bind` | — | `0.0.0.0` |
 | `--ttl` (`open`) | — | none (no expiry) |
+| `--with` (`open`) | — | print URL only |
 | `--no-start` (`open`) | — | auto-start daemon |
 
 Runtime files (socket / pid / log): `$XDG_RUNTIME_DIR/javinfo/` (fallback `/tmp/javinfo-$UID/`).
@@ -118,6 +128,7 @@ src/
   main.rs           # entry, tracing, dispatch
   cli.rs            # clap root + subcommands
   config.rs         # ~/.config/javinfo
+  players.rs        # detect/launch vlc, mpv, …
   api/              # api.javinfo.dev client
   commands/         # login, movie, serve
   serve/            # HLS proxy domain logic

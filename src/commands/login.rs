@@ -5,6 +5,7 @@ use tracing::info;
 
 use crate::cli::LoginArgs;
 use crate::config::Config;
+use crate::players;
 
 pub fn run(args: LoginArgs) -> Result<()> {
     let key = match args.api_key {
@@ -33,10 +34,39 @@ pub fn run(args: LoginArgs) -> Result<()> {
 
     let mut cfg = Config::load().unwrap_or_default();
     cfg.api_key = Some(key);
+
+    if !args.no_scan_players {
+        let found = players::discover();
+        cfg.players = found;
+    }
+
     let path = cfg.save()?;
 
     println!("Saved API key to {}", path.display());
-    info!(path = %path.display(), "config written");
+    if args.no_scan_players {
+        if cfg.players.is_empty() {
+            println!("players  (unchanged, none configured)");
+        } else {
+            println!("players  (unchanged)");
+            for (id, exe) in &cfg.players {
+                println!("  {id:<10} {exe}");
+            }
+        }
+    } else if cfg.players.is_empty() {
+        println!(
+            "players  none found on PATH (install vlc/mpv for `javinfo open --with …`)"
+        );
+        println!(
+            "         known ids: {}",
+            players::known_ids().join(", ")
+        );
+    } else {
+        println!("players  (for `javinfo open --with <id>`)");
+        for (id, exe) in &cfg.players {
+            println!("  {id:<10} {exe}");
+        }
+    }
+    info!(path = %path.display(), players = cfg.players.len(), "config written");
     Ok(())
 }
 
