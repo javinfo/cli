@@ -22,6 +22,23 @@ cargo build --release
 # binary: target/release/javinfo
 ```
 
+### Install on `$PATH`
+
+```bash
+# installs to ~/.cargo/bin/javinfo (re-run with --force to update)
+cargo install --path . --force
+```
+
+Ensure Cargo’s bin dir is on your `PATH`:
+
+```bash
+# usually already set if you used rustup; otherwise:
+export PATH="$HOME/.cargo/bin:$PATH"
+# or: source "$HOME/.cargo/env"
+```
+
+Then `javinfo --version` should work from any directory. Without installing, run the release binary directly: `./target/release/javinfo …` or `cargo run --release -- …`.
+
 ## Auth
 
 Get a key (`jvi_…`) from [app.javinfo.dev](https://app.javinfo.dev), then:
