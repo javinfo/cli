@@ -6,8 +6,7 @@
 #   3. This workflow builds assets and creates the release
 #
 # Asset names (for a future install.sh):
-#   javinfo-<version>-<rust-target>.tar.gz   (Unix)
-#   javinfo-<version>-<rust-target>.zip      (Windows)
+#   javinfo-<version>-<rust-target>.tar.gz
 #   sha256sums.txt
 
 name: Release
@@ -24,9 +23,6 @@ env:
   CARGO_TERM_COLOR: always
   # Faster, reproducible-ish CI builds for pure Rust + aws-lc
   CARGO_INCREMENTAL: "0"
-  # reqwest/rustls → aws-lc-sys: allow prebuilt NASM objects on Windows CI
-  # when the assembler is missing (avoids flaky Windows release builds).
-  AWS_LC_SYS_PREBUILT_NASM: "1"
 
 jobs:
   # Fail fast if tag does not match Cargo.toml version.
@@ -74,20 +70,14 @@ jobs:
       matrix:
         include:
           # Native hosts only — aws-lc-sys (via rustls/reqwest) is painful to cross-compile.
-          # Intel macOS (x86_64-apple-darwin) omitted: macos-13 runners are retired; paid
-          # Intel labels only. Re-add later if needed.
+          # No Windows: serve control uses Unix domain sockets (tokio::net::Unix*).
+          # No Intel macOS: macos-13 free runners retired.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            archive: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-            archive: tar.gz
           - target: aarch64-apple-darwin
             os: macos-latest
-            archive: tar.gz
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            archive: zip
 
     steps:
       - uses: actions/checkout@v4
@@ -103,15 +93,10 @@ jobs:
           key: release-${{ matrix.target }}
           shared-key: release
 
-      - name: Install NASM (Windows / aws-lc)
-        if: runner.os == 'Windows'
-        uses: ilammy/setup-nasm@v1
-
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package (Unix)
-        if: matrix.archive == 'tar.gz'
+      - name: Package
         shell: bash
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -126,25 +111,6 @@ jobs:
           tar -C "$STAGE" -czf "$ARCHIVE" javinfo
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
           ls -lh "$ARCHIVE"
-
-      - name: Package (Windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $bin = "target/$env:TARGET/release/javinfo.exe"
-          if (-not (Test-Path $bin)) { throw "missing binary: $bin" }
-          $stage = Join-Path $env:RUNNER_TEMP "javinfo-stage"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item $bin (Join-Path $stage "javinfo.exe")
-          $archive = "javinfo-$env:VERSION-$env:TARGET.zip"
-          if (Test-Path $archive) { Remove-Item $archive }
-          Compress-Archive -Path (Join-Path $stage "javinfo.exe") -DestinationPath $archive
-          "ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Get-Item $archive | Format-List Name, Length
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

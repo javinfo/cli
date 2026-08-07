@@ -17,9 +17,11 @@ GitHub Releases ship stripped release builds for common platforms:
 | Linux x86_64 | `javinfo-<ver>-x86_64-unknown-linux-gnu.tar.gz` |
 | Linux arm64 | `javinfo-<ver>-aarch64-unknown-linux-gnu.tar.gz` |
 | macOS Apple Silicon | `javinfo-<ver>-aarch64-apple-darwin.tar.gz` |
-| Windows x86_64 | `javinfo-<ver>-x86_64-pc-windows-msvc.zip` |
 
-macOS Intel is not shipped as a prebuilt (GitHub retired free Intel runners). Build from source there.
+Not shipped as prebuilts (build from source if needed):
+
+- **macOS Intel** — free GitHub Intel runners retired
+- **Windows** — `serve` control uses Unix domain sockets (Unix/macOS only for now)
 
 Browse [Releases](https://github.com/javinfo/cli/releases). Each release includes `sha256sums.txt`.
 
