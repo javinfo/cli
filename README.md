@@ -80,6 +80,17 @@ variant  https://surrit.com/…/1280x720/video.m3u8
 
 Save API key to local config and scan `PATH` for video clients (see Auth above).
 
+### `status`
+
+Local overview: API key (source + masked preview), configured players, and serve daemon.
+
+```bash
+javinfo status
+javinfo status --json
+```
+
+Does not call the API or print the full key. Daemon section is non-fatal when the process is down (unlike `javinfo serve status`, which errors if nothing is running).
+
 ### `serve` / `open`
 
 LAN HLS re-stream **daemon** with **opaque session tokens**. Resolve goes through the javinfo API (`missav` streams); the proxy injects Referer + browser UA, picks a height-capped variant, and rewrites `.jpeg` segments to `.ts` for ffmpeg-based players.
@@ -114,7 +125,7 @@ with   vlc (/usr/bin/vlc)
 | Flag | Env | Default |
 |------|-----|---------|
 | `--port` / `-p` | `PORT` | `8787` |
-| `--max-height` | `MAX_HEIGHT` | `480` |
+| `--max-height` | `MAX_HEIGHT` | `1080` |
 | `--bind` | — | `0.0.0.0` |
 | `--ttl` (`open`) | — | none (no expiry) |
 | `--with` (`open`) | — | print URL only |
@@ -133,7 +144,7 @@ src/
   config.rs         # ~/.config/javinfo
   players.rs        # detect/launch vlc, mpv, …
   api/              # api.javinfo.dev client
-  commands/         # login, movie, open, serve
+  commands/         # login, movie, open, serve, status
   serve/            # HLS proxy domain logic
   util/             # shared helpers
 ```

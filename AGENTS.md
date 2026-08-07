@@ -74,6 +74,7 @@ Entry: `src/main.rs` → `Cli::parse()` → match on `Commands`.
 |-----|--------|------|
 | `login` | `commands/login.rs` | Save key + optional player scan |
 | `movie <code>` | `commands/movie.rs` | API lookup; default provider **`missav`** (HLS streams) |
+| `status` | `commands/status.rs` | Auth + players + serve daemon overview |
 | `serve` / `serve open` / … | `commands/serve.rs` | Daemon lifecycle + open session |
 | `open <code>` | `commands/open.rs` | Alias for `serve open` (auto-start daemon) |
 
@@ -100,6 +101,7 @@ src/
     movie.rs
     open.rs
     serve.rs
+    status.rs
   serve/            # LAN HLS proxy domain logic
     control.rs      # daemon control (socket / pid / start-stop)
     hls.rs          # playlist rewrite, segment proxy
@@ -124,7 +126,7 @@ src/
 
 - Local daemon re-streams HLS with **opaque session tokens** (codes are not auth).
 - Injects Referer + browser UA when fetching upstream; height-caps variants; rewrites `.jpeg` segments to `.ts` for ffmpeg-based players.
-- Defaults: port **8787**, max height **480**, bind `0.0.0.0`.
+- Defaults: port **8787**, max height **1080**, bind `0.0.0.0`.
 - Runtime files: `$XDG_RUNTIME_DIR/javinfo/` (fallback `/tmp/javinfo-$UID/`).
 - Sessions do not expire by default; `--ttl <hours>` optional on open.
 

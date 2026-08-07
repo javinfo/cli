@@ -22,6 +22,7 @@ async fn main() -> Result<()> {
         Commands::Movie(args) => commands::movie::run(args).await?,
         Commands::Serve(args) => commands::serve::run(args).await?,
         Commands::Open(args) => commands::open::run(args).await?,
+        Commands::Status(args) => commands::status::run(args).await?,
     }
 
     Ok(())

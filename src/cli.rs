@@ -41,6 +41,16 @@ pub enum Commands {
     ///
     /// Alias for `javinfo serve open <code>`.
     Open(OpenArgs),
+
+    /// Show local auth, configured players, and serve daemon status.
+    Status(StatusArgs),
+}
+
+#[derive(Debug, Parser)]
+pub struct StatusArgs {
+    /// Print JSON instead of human text.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -75,7 +85,7 @@ pub struct ServeArgs {
     pub port: u16,
 
     /// Prefer HLS variants with height ≤ this value (daemon default).
-    #[arg(long, env = "MAX_HEIGHT", default_value_t = 480, global = true)]
+    #[arg(long, env = "MAX_HEIGHT", default_value_t = 1080, global = true)]
     pub max_height: u32,
 
     /// Bind address (default: all interfaces).
@@ -155,6 +165,6 @@ pub struct OpenArgs {
     pub bind: String,
 
     /// Default max height when auto-starting the daemon.
-    #[arg(long, env = "MAX_HEIGHT", default_value_t = 480)]
+    #[arg(long, env = "MAX_HEIGHT", default_value_t = 1080)]
     pub daemon_max_height: u32,
 }
