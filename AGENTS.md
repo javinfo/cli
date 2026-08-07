@@ -28,7 +28,6 @@ Human-facing usage lives in [README.md](README.md). Prefer updating README when 
 - **Errors**: color-eyre + thiserror (API layer)
 - **Config**: serde + toml under XDG (`directories`)
 - **Logging**: tracing + tracing-subscriber (`EnvFilter`; `-v` / `-vv` or `RUST_LOG`)
-- **HTML scrape leftovers**: scraper (legacy MissAV extract path — not the primary resolve path)
 
 ## Common commands
 
@@ -109,8 +108,6 @@ src/
     runtime.rs      # process lifecycle
     session.rs      # opaque session tokens
     state.rs
-    extract.rs      # legacy MissAV HTML extract (dead_code; unused on hot path)
-    packer.rs       # packer unpacker (tests / optional scrape fallback)
   util/             # http, net helpers
 ```
 
@@ -118,7 +115,7 @@ src/
 
 ### API client
 
-- Resolve titles and streams through **javinfo API**, not by scraping MissAV HTML on the hot path.
+- Resolve titles and streams through the **javinfo API** only (no HTML scrape path).
 - `movie` defaults provider pin to **`missav`** so `result.extra.streams` includes HLS.
 - `serve` / `open` also resolve via the API (`missav` streams), then proxy locally.
 
@@ -129,10 +126,6 @@ src/
 - Defaults: port **8787**, max height **1080**, bind `0.0.0.0`.
 - Runtime files: `$XDG_RUNTIME_DIR/javinfo/` (fallback `/tmp/javinfo-$UID/`).
 - Sessions do not expire by default; `--ttl <hours>` optional on open.
-
-### Legacy code
-
-`serve/extract.rs` and `serve/packer.rs` are retained but marked unused / test-oriented. Prefer API resolve; do not revive scrape as the primary path without an explicit product decision.
 
 ## Coding conventions
 

@@ -1,6 +1,6 @@
 [package]
 name = "javinfo"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "javinfo CLI — search, streams, and local tools"
 license = "MIT"
@@ -26,7 +26,6 @@ local-ip-address = "0.6.13"
 regex = "1.13.1"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "gzip", "stream", "json"] }
 rpassword = "7.5.4"
-scraper = "0.27.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 thiserror = "2.0.19"
