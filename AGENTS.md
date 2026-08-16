@@ -74,6 +74,7 @@ Entry: `src/main.rs` → `Cli::parse()` → match on `Commands`.
 | `login` | `commands/login.rs` | Save key + optional player scan |
 | `movie <code>` | `commands/movie.rs` | API lookup; no pin by default; optional `--providers` |
 | `status` | `commands/status.rs` | Auth + players + serve daemon overview |
+| `nfo` | `commands/nfo.rs` | Scan videos → `/movie` → NFO + artwork (+ optional `--write`) |
 | `serve` / `serve open` / … | `commands/serve.rs` | Daemon lifecycle + open session |
 | `open <code>` | `commands/open.rs` | Alias for `serve open` (auto-start daemon) |
 
@@ -101,6 +102,12 @@ src/
     open.rs
     serve.rs
     status.rs
+    nfo.rs
+  nfo/              # library NFO + artwork
+    run.rs          # concurrent scan pipeline
+    write.rs        # Kodi movie XML
+    layout.rs       # sidecar / --write paths
+    code.rs         # DVD-id parse
   serve/            # LAN HLS proxy domain logic
     control.rs      # daemon control (socket / pid / start-stop)
     hls.rs          # playlist rewrite, segment proxy
@@ -117,6 +124,7 @@ src/
 
 - Resolve titles and streams through the **javinfo API** only (no HTML scrape path).
 - `movie` does **not** pin providers (API waterfall). Optional `--providers missav` / `fanza,missav`.
+- `nfo` pins **`fanza,dmm`** by default (rich metadata). `--write torrent` forces **`javdb`**. `--provider` overrides (warns if not the default).
 - `serve` / `open` always pin **`missav`** (HLS only), then proxy locally.
 
 ### LAN HLS serve
@@ -152,17 +160,3 @@ src/
 - Release profile already LTO + strip — do not weaken for “smaller CI time” without an explicit ask.
 - Installer: [`install.sh`](install.sh) at repo root — detect OS/arch, download matching asset, verify `sha256sums.txt`, install to `INSTALL_DIR` (default `~/.local/bin`). Intended to be served at `https://javinfo.dev/install.sh` (hosting is outside this repo).
 - Do not bake API keys or private stream URLs into release artifacts.
-
-## Sibling javinfo repos (context only)
-
-Parent monorepo-style layout under `~/Work/javinfo/`:
-
-| Path | Role |
-|------|------|
-| `core/` | Main API + web control plane |
-| `web/` | Marketing site |
-| `docs/` | docs.javinfo.dev |
-| `cli/` | **this repo** |
-| `mcp/` | MCP server |
-
-When API contract questions arise, check docs.javinfo.dev or `core` — don't invent endpoints.

@@ -149,6 +149,23 @@ variant  https://surrit.com/…/1280x720/video.m3u8
 …
 ```
 
+### `nfo`
+
+Scan a folder (or one file), look up each DVD code, write Kodi/Jellyfin NFO + artwork next to the video. Does **not** rename or move files unless you pass `--write`.
+
+```bash
+javinfo nfo ~/Videos/JAV
+javinfo nfo ~/Videos/SSIS-001.mkv
+javinfo nfo ~/Videos/JAV --dry-run
+javinfo nfo ~/Videos/JAV --write              # folder + rename to SSIS-001/SSIS-001.mp4
+javinfo nfo ~/Videos/JAV --write torrent      # also torrent/magnet files; pins javdb
+javinfo nfo ~/Videos/JAV --provider missav    # warns: metadata may be incomplete
+```
+
+Default `/movie` providers are `fanza,dmm`. `--write torrent` forces `javdb` and warns. Existing `*.nfo` files are skipped (`--force` to refresh). Trailer/sample is downloaded when the API has a URL (`--no-trailer` to skip). Up to 10 HTTP requests run at once.
+
+Sidecars (in-place): `{stem}.nfo`, `{stem}-poster.jpg`, `{stem}-fanart.jpg`, `{stem}-thumb.jpg`, `{stem}-trailer.mp4`, `extrafanart/`.
+
 ### `login`
 
 Save API key to local config and scan `PATH` for video clients (see Auth above).

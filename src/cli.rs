@@ -1,4 +1,6 @@
-use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
 
 /// javinfo CLI — search, streams, and local tools.
 #[derive(Debug, Parser)]
@@ -44,6 +46,66 @@ pub enum Commands {
 
     /// Show local auth, configured players, and serve daemon status.
     Status(StatusArgs),
+
+    /// Scan local videos, pull metadata, write NFO + artwork.
+    ///
+    /// Default: sidecars next to each file (no rename). `--write` folders
+    /// and renames; `--write torrent` also drops torrent/magnet files and
+    /// pins provider `javdb`.
+    Nfo(NfoArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum NfoWriteArg {
+    Default,
+    Torrent,
+}
+
+#[derive(Debug, Parser)]
+pub struct NfoArgs {
+    /// Directory or video file to scan.
+    pub path: PathBuf,
+
+    /// Print the plan and fetch metadata; write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Overwrite existing NFO / artwork.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Mutate the library: folder + rename (`default`), or that plus torrents.
+    ///
+    /// Bare `--write` is `--write default`. `--write torrent` includes default.
+    #[arg(
+        long = "write",
+        value_enum,
+        num_args = 0..=1,
+        default_missing_value = "default"
+    )]
+    pub write: Option<NfoWriteArg>,
+
+    /// Providers for `/movie` (comma-separated). Default `fanza,dmm`.
+    ///
+    /// Ignored when `--write torrent` (forced to `javdb`).
+    #[arg(long = "provider", value_name = "LIST", default_value = "fanza,dmm")]
+    pub provider: String,
+
+    /// Skip poster / fanart / gallery downloads.
+    #[arg(long)]
+    pub no_images: bool,
+
+    /// Skip trailer / sample download.
+    #[arg(long)]
+    pub no_trailer: bool,
+
+    /// Max extrafanart stills (after the first gallery image used as fanart).
+    #[arg(long, default_value_t = 8)]
+    pub max_gallery: usize,
+
+    /// Print JSON summary instead of human text.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Parser)]

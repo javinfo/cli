@@ -32,8 +32,11 @@ pub enum ApiError {
     #[error("{0}")]
     Unprocessable(String),
 
-    #[error("{0}")]
-    RateLimited(String),
+    #[error("{message}")]
+    RateLimited {
+        message: String,
+        retry_after: Option<u64>,
+    },
 
     #[error("{message}")]
     Status {
@@ -66,7 +69,10 @@ impl ApiError {
             402 => Self::PaymentRequired,
             404 => Self::NotFound(humanize_not_found(raw)),
             422 => Self::Unprocessable(humanize_unprocessable(raw)),
-            429 => Self::RateLimited(humanize_rate_limited(raw, retry_after)),
+            429 => Self::RateLimited {
+                message: humanize_rate_limited(raw, retry_after),
+                retry_after,
+            },
             _ => Self::Status {
                 status,
                 message: humanize_status(status, raw),
@@ -78,6 +84,13 @@ impl ApiError {
         Self::Http {
             message: humanize_reqwest(&err),
             source: err,
+        }
+    }
+
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            Self::RateLimited { retry_after, .. } => *retry_after,
+            _ => None,
         }
     }
 

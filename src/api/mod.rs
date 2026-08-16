@@ -8,4 +8,6 @@ pub use client::{JavinfoClient, DEFAULT_BASE_URL};
 #[allow(unused_imports)] // public surface for future commands
 pub use error::ApiError;
 #[allow(unused_imports)]
-pub use types::{MovieExtra, MovieResponse, MovieResult, Streams};
+pub use types::{
+    DownloadLink, MovieExtra, MovieResponse, MovieResult, Streams, TorrentLink,
+};
