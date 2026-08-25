@@ -126,6 +126,7 @@ src/
 - `movie` does **not** pin providers (API waterfall). Optional `--providers missav` / `fanza,missav`.
 - `nfo` pins **`fanza,dmm`** by default (rich metadata). `--write torrent` forces **`javdb`**. `--provider` overrides (warns if not the default).
 - `serve` / `open` always pin **`missav`** (HLS only), then proxy locally.
+- [App attribution](https://docs.javinfo.dev/docs/attribution) headers are sent as reqwest default headers in `api/client.rs` (`HTTP-Referer` = repo URL, `x-javinfo-title`, `x-javinfo-categories`). `javinfo.dev` is excluded from rankings, so the referer must stay the GitHub repo.
 
 ### LAN HLS serve
 

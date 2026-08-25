@@ -14,6 +14,12 @@ pub const DEFAULT_BASE_URL: &str = "https://api.javinfo.dev";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// App attribution (https://docs.javinfo.dev/docs/attribution).
+/// `javinfo.dev` is excluded from the rankings, so the repo is the canonical URL.
+const APP_REFERER: &str = "https://github.com/javinfo/cli";
+const APP_TITLE: &str = "javinfo CLI";
+const APP_CATEGORIES: &str = "cli,metadata,streaming";
+
 #[derive(Debug, Clone)]
 pub struct JavinfoClient {
     http: reqwest::Client,
@@ -36,6 +42,12 @@ impl JavinfoClient {
         headers.insert(
             USER_AGENT,
             HeaderValue::from_str(&ua).expect("user-agent is ascii"),
+        );
+        headers.insert("HTTP-Referer", HeaderValue::from_static(APP_REFERER));
+        headers.insert("x-javinfo-title", HeaderValue::from_static(APP_TITLE));
+        headers.insert(
+            "x-javinfo-categories",
+            HeaderValue::from_static(APP_CATEGORIES),
         );
 
         let http = reqwest::Client::builder()
