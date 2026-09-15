@@ -234,6 +234,9 @@ async fn handle_open(state: &AppState, p: OpenParams) -> ControlResponse {
 
     let max_height = p.max_height.unwrap_or(state.default_max_height);
     let token = session::new_token();
+    // The link is the only thing that says how this stream's segments are
+    // disguised; anything unrecognised falls back to the missav handling.
+    let flavor = crate::serve::flavor::Flavor::detect(&p.master);
     let session = Session {
         token: token.clone(),
         code: p.code.clone(),
@@ -244,7 +247,9 @@ async fn handle_open(state: &AppState, p: OpenParams) -> ControlResponse {
         master: p.master,
         variants: p.variants,
         max_height,
+        flavor,
         base: None,
+        segments: Vec::new(),
         created_at: std::time::Instant::now(),
         expires_at: session::ttl_from_hours(p.ttl_hours),
     };

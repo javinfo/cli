@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::flavor::Flavor;
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub token: String,
@@ -16,8 +18,14 @@ pub struct Session {
     pub master: String,
     pub variants: Vec<String>,
     pub max_height: u32,
+    /// Which upstream's segment disguise applies (picked from `master`).
+    pub flavor: Flavor,
     /// CDN directory for segments (set after first successful playlist resolve).
+    /// missav only — sextb segments live off-directory, see `segments`.
     pub base: Option<String>,
+    /// Resolved absolute segment URLs, indexed by the N in `videoN.ts`. Empty on
+    /// the missav path, which derives each URL from `base` + name instead.
+    pub segments: Vec<String>,
     #[allow(dead_code)]
     pub created_at: Instant,
     pub expires_at: Option<Instant>,
@@ -198,7 +206,9 @@ mod tests {
             master: "https://x/m.m3u8".into(),
             variants: vec![],
             max_height: 480,
+            flavor: Flavor::Missav,
             base: None,
+            segments: vec![],
             created_at: Instant::now(),
             expires_at: Some(Instant::now() - Duration::from_secs(1)),
         };

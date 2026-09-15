@@ -8,7 +8,10 @@ use regex::Regex;
 use std::sync::LazyLock;
 use tracing::{error, info};
 
-use crate::serve::hls::{self, count_ts_segments, pick_variant, rewrite_segment_names};
+use crate::serve::flavor::Flavor;
+use crate::serve::hls::{
+    self, count_ts_segments, pick_variant, rewrite_absolute_segments, rewrite_segment_names,
+};
 use crate::serve::state::AppState;
 use crate::util::http::{fetch_bytes, fetch_text};
 
@@ -121,7 +124,7 @@ async fn resolve_playlist(
     state: &AppState,
     token: &str,
 ) -> Result<(String, String, usize, String), PlaylistError> {
-    let (master, max_height, filename) = {
+    let (master, max_height, filename, flavor) = {
         let store = state.sessions.read().await;
         let Some(s) = store.get(token) else {
             return Err(PlaylistError::NotFound);
@@ -130,38 +133,91 @@ async fn resolve_playlist(
             s.master.clone(),
             s.max_height,
             crate::serve::session::playlist_filename(&s.code),
+            s.flavor,
         )
     };
 
-    let master_txt = fetch_text(&state.client, &master)
+    let referer = Flavor::referer_for(&master);
+    let mut master_txt = fetch_text(&state.client, &master, referer)
         .await
         .map_err(PlaylistError::Other)?;
+
+    // sextb hands out embed-page links as often as CDN links; the playlist is
+    // inside the HTML, and the flavor has to be re-read from the resolved URL
+    // because the embed host says nothing about the segments behind it.
+    let mut master = master;
+    let mut flavor = flavor;
+    if !hls::is_playlist(&master_txt) {
+        let found = hls::embedded_playlist(&master_txt)
+            .ok_or_else(|| {
+                PlaylistError::Other(color_eyre::eyre::eyre!(
+                    "{master} is not a playlist and carries no stream link — the stream may have expired"
+                ))
+            })?
+            .to_string();
+        flavor = Flavor::detect(&found);
+        master_txt = fetch_text(&state.client, &found, Flavor::referer_for(&found))
+            .await
+            .map_err(PlaylistError::Other)?;
+        master = found;
+    }
+
     let variant_url = pick_variant(&master, &master_txt, max_height);
-    let variant_txt = fetch_text(&state.client, &variant_url)
+    let variant_txt = fetch_text(&state.client, &variant_url, Flavor::referer_for(&variant_url))
         .await
         .map_err(PlaylistError::Other)?;
-    let base = hls::dirname(&variant_url);
+
+    // missav: segments are names under one directory, bytes already clean TS.
+    // sextb: segments are absolute signed URLs on a foreign host, so the table
+    // of resolved URLs rides in the session instead of a base directory.
+    let (body, base, segments) = match flavor {
+        Flavor::Missav => (
+            rewrite_segment_names(&variant_txt),
+            Some(hls::dirname(&variant_url)),
+            Vec::new(),
+        ),
+        Flavor::Sextb => {
+            let (body, urls) = rewrite_absolute_segments(&variant_txt);
+            (body, None, urls)
+        }
+    };
 
     {
         let mut store = state.sessions.write().await;
         let Some(s) = store.get_mut(token) else {
             return Err(PlaylistError::NotFound);
         };
-        s.base = Some(base);
+        s.base = base;
+        s.segments = segments;
+        // `segment()` reads the flavor back out, so an embed-resolved one has to
+        // land here or the bodies get handled as missav's.
+        s.flavor = flavor;
     }
 
-    let body = rewrite_segment_names(&variant_txt);
     let segs = count_ts_segments(&body);
     Ok((body, variant_url, segs, filename))
 }
 
 async fn segment(state: AppState, token: String, file: String) -> Response {
-    let base = {
+    let located = {
         let store = state.sessions.read().await;
-        store.get(&token).and_then(|s| s.base.clone())
+        store.get(&token).map(|s| match s.flavor {
+            // Disguise is name-only: swap the extension back and append to base.
+            Flavor::Missav => (
+                s.base
+                    .as_ref()
+                    .map(|base| format!("{base}{}", file.replacen(".ts", ".jpeg", 1))),
+                s.flavor,
+            ),
+            // Disguise is a signed absolute URL: look it up by the name's index.
+            Flavor::Sextb => (
+                hls::segment_index(&file).and_then(|i| s.segments.get(i).cloned()),
+                s.flavor,
+            ),
+        })
     };
 
-    let Some(base) = base else {
+    let Some((Some(seg_url), flavor)) = located else {
         info!(token = %short(&token), file = %file, "409 no playlist loaded");
         return (
             StatusCode::CONFLICT,
@@ -170,15 +226,22 @@ async fn segment(state: AppState, token: String, file: String) -> Response {
             .into_response();
     };
 
-    let remote_name = file.replacen(".ts", ".jpeg", 1);
-    let seg_url = format!("{base}{remote_name}");
-
-    match fetch_bytes(&state.client, &seg_url).await {
+    // The referer is decided per fetched URL, not per flavor: the segment host is
+    // usually a third one, and a foreign Referer there is answered with `429`.
+    match fetch_bytes(&state.client, &seg_url, Flavor::referer_for(&seg_url)).await {
         Ok((status, buf)) if status.is_success() => {
+            // sextb wraps each segment in a real PNG; ffmpeg-based players
+            // reject the whole stream unless the header comes off first.
+            let skipped = match flavor {
+                Flavor::Missav => 0,
+                Flavor::Sextb => hls::fake_header_len(&buf),
+            };
+            let buf = buf.slice(skipped..);
             info!(
                 token = %short(&token),
                 file = %file,
                 kib = format!("{:.0}", buf.len() as f64 / 1024.0),
+                skipped,
                 "SEG 200"
             );
             Response::builder()

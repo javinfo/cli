@@ -183,7 +183,18 @@ Does not call the API or print the full key. Daemon section is non-fatal when th
 
 ### `serve` / `open`
 
-LAN HLS re-stream **daemon** with **opaque session tokens**. Resolve goes through the javinfo API (`missav` streams); the proxy injects Referer + browser UA, picks a height-capped variant, and rewrites `.jpeg` segments to `.ts` for ffmpeg-based players.
+LAN HLS re-stream **daemon** with **opaque session tokens**. Resolve goes through the javinfo API — `missav` first, then `sextb` when missav has no match; the proxy sends player-shaped headers, picks a height-capped variant, and undisguises segments for ffmpeg-based players. The Referer follows the fetched host: missav's CDN requires its own origin, while sextb's answers a foreign one with `429`, so those fetches carry none.
+
+Both upstreams hide MPEG-TS behind an image, differently, so the handling is picked from the master URL (`serve/flavor.rs` — anything unrecognised takes the missav path):
+
+| Source | Segments | Fix applied |
+|---|---|---|
+| **missav** | `videoN.jpeg` under one CDN directory, bytes already clean TS | relabel `.jpeg`/`.jpg` → `.ts` |
+| **sextb** | absolute signed `lh3.googleusercontent.com/d/…=d` URLs, each served as a real PNG | rewrite to local `videoN.ts` + keep a URL table on the session, and strip the PNG header (941 bytes) off each body |
+
+Without the strip, ffmpeg rejects the whole stream (`Invalid data found when processing input`) — `-allowed_extensions ALL` does not help, since the segment URL has no media extension to allow and the PNG prefix is a second, separate blocker.
+
+sextb also hands out `turboplays.click/t/<id>` links, which are embed *pages*: the daemon lifts the `.m3u8` out of the HTML and re-reads the flavor from that URL. Some sextb links are simply dead upstream (`404`, or a variant CDN with no DNS) — nothing local can rescue those, so the session falls back to missav when the API has it there.
 
 ```bash
 # One-shot: auto-starts the daemon if needed, prints a play URL

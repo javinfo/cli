@@ -15,11 +15,33 @@ pub fn build_client() -> Result<Client> {
         .wrap_err("could not build the HTTP client used for stream proxying")
 }
 
-pub async fn fetch_text(client: &Client, url: &str) -> Result<String> {
-    let response = client
-        .get(url)
-        .header(reqwest::header::REFERER, REFERER)
+/// Headers a player sends. The upstream CDNs answer a bare client differently
+/// from a browser, so the proxy tries to look like one.
+fn media_request(
+    builder: reqwest::RequestBuilder,
+    referer: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let builder = builder
         .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .header(reqwest::header::ACCEPT, "*/*")
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header("sec-fetch-dest", "empty")
+        .header("sec-fetch-mode", "cors")
+        .header("sec-fetch-site", "cross-site");
+
+    // Sent only when the host wants one. A foreign Referer is answered with
+    // `429` by the segment CDNs, and the embed pages that front the streams
+    // declare `no-referrer` anyway, so omitting it is the faithful request.
+    match referer {
+        Some(referer) => builder.header(reqwest::header::REFERER, referer),
+        None => builder,
+    }
+}
+
+/// Fetch a playlist. `referer` is `None` for hosts that reject or do not want
+/// one — see `media_request`.
+pub async fn fetch_text(client: &Client, url: &str, referer: Option<&str>) -> Result<String> {
+    let response = media_request(client.get(url), referer)
         .send()
         .await
         .wrap_err_with(|| format!("could not fetch stream playlist from {url}"))?;
@@ -37,11 +59,13 @@ pub async fn fetch_text(client: &Client, url: &str) -> Result<String> {
         .wrap_err_with(|| format!("could not read playlist body from {url}"))
 }
 
-pub async fn fetch_bytes(client: &Client, url: &str) -> Result<(reqwest::StatusCode, bytes::Bytes)> {
-    let response = client
-        .get(url)
-        .header(reqwest::header::REFERER, REFERER)
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
+/// Fetch a segment body (see `fetch_text` for the referer rules).
+pub async fn fetch_bytes(
+    client: &Client,
+    url: &str,
+    referer: Option<&str>,
+) -> Result<(reqwest::StatusCode, bytes::Bytes)> {
+    let response = media_request(client.get(url), referer)
         .send()
         .await
         .wrap_err_with(|| format!("could not fetch stream segment from {url}"))?;

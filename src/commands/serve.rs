@@ -14,8 +14,10 @@ use crate::serve::state::AppState;
 use crate::util::http::build_client;
 use crate::util::net::lan_ip;
 
-/// `open` always pins missav — only that provider returns HLS for local re-stream.
-const OPEN_PROVIDER: &str = "missav";
+/// `open` asks only the providers that return HLS, in this order. missav comes
+/// first: it carries nearly everything and its links are CDN playlists, while
+/// sextb is thin cover and half its links need an embed hop (`serve/flavor.rs`).
+const OPEN_PROVIDERS: [&str; 2] = ["missav", "sextb"];
 
 pub async fn run(args: ServeArgs) -> Result<()> {
     runtime::require_unix_control()?;
@@ -56,30 +58,37 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Resolve via API first so failures never surface inside the player.
+    // Resolve via API first so failures never surface inside the player. A
+    // provider that misses is only fatal once every one of them has missed.
     let client = JavinfoClient::from_config()?;
-    info!(code, provider = OPEN_PROVIDER, "resolve movie for session");
-    let resp = client.movie(code, Some(OPEN_PROVIDER)).await?;
-
-    let result = resp.result.as_ref().ok_or_else(|| {
-        color_eyre::eyre::eyre!(
-            "API returned no details for `{code}` (missav matched but result was empty)"
-        )
-    })?;
-
-    let streams = result
-        .extra
-        .as_ref()
-        .and_then(|e| e.streams.as_ref())
-        .ok_or_else(|| {
-            color_eyre::eyre::eyre!(
-                "no HLS streams for `{code}` on missav — try another code or `javinfo movie {code}` for metadata"
-            )
-        })?;
-
-    if streams.master.trim().is_empty() {
-        bail!("stream list for `{code}` has an empty master URL — try again or another code");
+    let mut resolved = None;
+    for provider in OPEN_PROVIDERS {
+        info!(code, provider, "resolve movie for session");
+        let streams = match client.movie(code, Some(provider)).await {
+            Ok(resp) => resp
+                .result
+                .and_then(|result| {
+                    let streams = result.extra.as_ref().and_then(|e| e.streams.clone())?;
+                    Some((result, streams))
+                })
+                .filter(|(_, streams)| !streams.master.trim().is_empty()),
+            Err(e) => {
+                info!(code, provider, "provider did not resolve: {e}");
+                None
+            }
+        };
+        if let Some((result, streams)) = streams {
+            resolved = Some((provider, result, streams));
+            break;
+        }
     }
+
+    let Some((provider, result, streams)) = resolved else {
+        bail!(
+            "no HLS streams for `{code}` on {} — try another code or `javinfo movie {code}` for metadata",
+            OPEN_PROVIDERS.join(" or ")
+        );
+    };
 
     let paths = RuntimePaths::resolve()?;
     if !control::daemon_alive(&paths).await {
@@ -110,7 +119,7 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
         dvd_id: dvd_id.clone(),
         title: title.clone(),
         jacket_url: jacket_url.clone(),
-        provider: Some(OPEN_PROVIDER.to_string()),
+        provider: Some(provider.to_string()),
         master: streams.master.clone(),
         variants: streams.variants.clone(),
         max_height: args.max_height,

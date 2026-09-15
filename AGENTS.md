@@ -23,7 +23,7 @@ Human-facing usage lives in [README.md](README.md). Prefer updating README when 
 
 - **CLI**: clap (derive + env)
 - **Async runtime**: tokio
-- **HTTP client**: reqwest (rustls, gzip, stream, json)
+- **HTTP client**: reqwest (rustls, gzip, stream, json, **http2**)
 - **HTTP server** (serve): axum
 - **Errors**: color-eyre + thiserror (API layer)
 - **Config**: serde + toml under XDG (`directories`)
@@ -125,13 +125,15 @@ src/
 - Resolve titles and streams through the **javinfo API** only (no HTML scrape path).
 - `movie` does **not** pin providers (API waterfall). Optional `--providers missav` / `fanza,missav`.
 - `nfo` pins **`fanza,dmm`** by default (rich metadata). `--write torrent` forces **`javdb`**. `--provider` overrides (warns if not the default).
-- `serve` / `open` always pin **`missav`** (HLS only), then proxy locally.
+- `serve` / `open` ask only the HLS providers, **`missav` then `sextb`** (`commands/serve.rs`), and proxy locally. A provider that misses is not fatal until all of them have; sextb covers roughly one title in ten, so missav stays first.
 - [App attribution](https://docs.javinfo.dev/docs/attribution) headers are sent as reqwest default headers in `api/client.rs` (`HTTP-Referer` = repo URL, `x-javinfo-title`, `x-javinfo-categories`). `javinfo.dev` is excluded from rankings, so the referer must stay the GitHub repo.
 
 ### LAN HLS serve
 
 - Local daemon re-streams HLS with **opaque session tokens** (codes are not auth).
-- Injects Referer + browser UA when fetching upstream; height-caps variants; rewrites `.jpeg` segments to `.ts` for ffmpeg-based players.
+- Sends player-shaped headers when fetching upstream; height-caps variants; undisguises segments for ffmpeg-based players (`serve/flavor.rs` picks the handling from the master URL — missav relabels `.jpeg` → `.ts`, sextb keeps a URL table and strips a PNG header).
+- **Do not drop reqwest's `http2` feature.** Without it every upstream fetch goes out as HTTP/1.1, where hyper writes header names lowercase with `host` last; missav's Cloudflare answers that shape with `403` on every request, playlists and segments alike. Over h2 the same request passes. Symptom is a blanket `upstream returned 403 Forbidden` that curl cannot reproduce.
+- sextb hands out `turboplays.click/t/<id>` embed pages as often as CDN playlists. `resolve_playlist` detects a non-`#EXTM3U` body, lifts the `.m3u8` out of the page, and re-reads the flavor from the resolved URL (the page URL's id differs from the playlist's).
 - Defaults: port **8787**, max height **1080**, bind `0.0.0.0`.
 - Runtime files: `$XDG_RUNTIME_DIR/javinfo/` (fallback `/tmp/javinfo-$UID/`).
 - Sessions do not expire by default; `--ttl <hours>` optional on open.
