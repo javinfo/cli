@@ -196,6 +196,13 @@ pub struct OpenArgs {
     #[arg(long = "ttl")]
     pub ttl_hours: Option<u64>,
 
+    /// Ask one provider only (`missav` or `sextb`) instead of trying each.
+    ///
+    /// Default order is missav then sextb; missav carries nearly everything, so
+    /// pin sextb to exercise it.
+    #[arg(long, value_name = "NAME")]
+    pub provider: Option<String>,
+
     /// Do not auto-start the daemon if it is down.
     #[arg(long)]
     pub no_start: bool,

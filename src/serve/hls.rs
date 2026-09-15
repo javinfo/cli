@@ -15,9 +15,13 @@ static EMBED_M3U8: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"https?://[^\s"'\\<>]+\.m3u8[^\s"'\\<>]*"#).expect("embed playlist regex")
 });
 
-/// Pick the best HLS variant with height ≤ `max_h`.
-/// Falls back to the lowest height when nothing fits.
-pub fn pick_variant(master_url: &str, master_text: &str, max_h: u32) -> String {
+/// Rank the HLS variants by preference: the tallest that fits `max_h` first,
+/// then the shorter fits, then anything over the cap shortest-first.
+///
+/// A list rather than one pick because a master routinely advertises variants
+/// that are already gone — sextb's 1080 link 404s on titles whose 720 and 480
+/// links serve fine — so the caller walks down until a fetch succeeds.
+pub fn rank_variants(master_url: &str, master_text: &str, max_h: u32) -> Vec<String> {
     let base = dirname(master_url);
     // `lines()` handles both LF and CRLF; splitting on ['\r','\n'] would leave an
     // empty token between \r and \n and push each variant URL to i+2, skipping it.
@@ -42,17 +46,15 @@ pub fn pick_variant(master_url: &str, master_text: &str, max_h: u32) -> String {
     }
 
     if variants.is_empty() {
-        return master_url.to_string();
+        return vec![master_url.to_string()];
     }
 
-    let mut fit: Vec<_> = variants.iter().filter(|(h, _)| *h <= max_h).collect();
-    if !fit.is_empty() {
-        fit.sort_by_key(|b| std::cmp::Reverse(b.0));
-        return fit[0].1.clone();
-    }
+    let (mut fit, mut over): (Vec<_>, Vec<_>) =
+        variants.into_iter().partition(|(h, _)| *h <= max_h);
+    fit.sort_by_key(|(h, _)| std::cmp::Reverse(*h));
+    over.sort_by_key(|(h, _)| *h);
 
-    variants.sort_by_key(|a| a.0);
-    variants[0].1.clone()
+    fit.into_iter().chain(over).map(|(_, url)| url).collect()
 }
 
 /// True when a fetched body is an HLS playlist rather than a page.
@@ -156,29 +158,50 @@ mod tests {
 
     #[test]
     fn picks_highest_not_exceeding_max() {
-        let url = pick_variant(
-            "https://cdn.example/playlist.m3u8",
-            MASTER,
-            720,
-        );
-        assert_eq!(url, "https://cdn.example/720/video.m3u8");
+        let urls = rank_variants("https://cdn.example/playlist.m3u8", MASTER, 720);
+        assert_eq!(urls[0], "https://cdn.example/720/video.m3u8");
     }
 
     #[test]
     fn handles_crlf_master() {
         let crlf = MASTER.replace('\n', "\r\n");
-        let url = pick_variant("https://cdn.example/playlist.m3u8", &crlf, 1080);
-        assert_eq!(url, "https://cdn.example/1080/video.m3u8");
+        let urls = rank_variants("https://cdn.example/playlist.m3u8", &crlf, 1080);
+        assert_eq!(urls[0], "https://cdn.example/1080/video.m3u8");
     }
 
     #[test]
     fn falls_back_to_lowest_when_none_fit() {
-        let url = pick_variant(
-            "https://cdn.example/playlist.m3u8",
-            MASTER,
-            240,
+        let urls = rank_variants("https://cdn.example/playlist.m3u8", MASTER, 240);
+        assert_eq!(urls[0], "https://cdn.example/360/video.m3u8");
+    }
+
+    #[test]
+    fn ranks_every_variant_so_a_dead_one_can_be_skipped() {
+        // A dead 1080 leaves 720 then 360 to try, in that order.
+        let urls = rank_variants("https://cdn.example/playlist.m3u8", MASTER, 1080);
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example/1080/video.m3u8",
+                "https://cdn.example/720/video.m3u8",
+                "https://cdn.example/360/video.m3u8",
+            ]
         );
-        assert_eq!(url, "https://cdn.example/360/video.m3u8");
+        // Over-cap variants stay available, shortest first, behind every fit.
+        let capped = rank_variants("https://cdn.example/playlist.m3u8", MASTER, 360);
+        assert_eq!(
+            capped,
+            vec![
+                "https://cdn.example/360/video.m3u8",
+                "https://cdn.example/720/video.m3u8",
+                "https://cdn.example/1080/video.m3u8",
+            ]
+        );
+        // A master with no variants is its own only candidate.
+        assert_eq!(
+            rank_variants("https://cdn.example/playlist.m3u8", "#EXTM3U\n", 1080),
+            vec!["https://cdn.example/playlist.m3u8"]
+        );
     }
 
     #[test]

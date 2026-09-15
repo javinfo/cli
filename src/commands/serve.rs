@@ -61,8 +61,12 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
     // Resolve via API first so failures never surface inside the player. A
     // provider that misses is only fatal once every one of them has missed.
     let client = JavinfoClient::from_config()?;
+    let providers: Vec<&str> = match args.provider.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => vec![name],
+        _ => OPEN_PROVIDERS.to_vec(),
+    };
     let mut resolved = None;
-    for provider in OPEN_PROVIDERS {
+    for provider in providers.iter().copied() {
         info!(code, provider, "resolve movie for session");
         let streams = match client.movie(code, Some(provider)).await {
             Ok(resp) => resp
@@ -86,7 +90,7 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
     let Some((provider, result, streams)) = resolved else {
         bail!(
             "no HLS streams for `{code}` on {} — try another code or `javinfo movie {code}` for metadata",
-            OPEN_PROVIDERS.join(" or ")
+            providers.join(" or ")
         );
     };
 

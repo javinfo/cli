@@ -10,7 +10,7 @@ use tracing::{error, info};
 
 use crate::serve::flavor::Flavor;
 use crate::serve::hls::{
-    self, count_ts_segments, pick_variant, rewrite_absolute_segments, rewrite_segment_names,
+    self, count_ts_segments, rewrite_absolute_segments, rewrite_segment_names,
 };
 use crate::serve::state::AppState;
 use crate::util::http::{fetch_bytes, fetch_text};
@@ -162,10 +162,25 @@ async fn resolve_playlist(
         master = found;
     }
 
-    let variant_url = pick_variant(&master, &master_txt, max_height);
-    let variant_txt = fetch_text(&state.client, &variant_url, Flavor::referer_for(&variant_url))
-        .await
-        .map_err(PlaylistError::Other)?;
+    // Walk the ranked variants: masters advertise heights whose CDN link is
+    // already dead, and the next one down usually plays.
+    let ranked = hls::rank_variants(&master, &master_txt, max_height);
+    let mut attempt = None;
+    for url in &ranked {
+        match fetch_text(&state.client, url, Flavor::referer_for(url)).await {
+            Ok(txt) => {
+                attempt = Some((url.clone(), txt));
+                break;
+            }
+            Err(e) => info!(variant = %url, "variant unavailable, trying the next: {e}"),
+        }
+    }
+    let Some((variant_url, variant_txt)) = attempt else {
+        return Err(PlaylistError::Other(color_eyre::eyre::eyre!(
+            "no variant of {master} could be fetched ({} tried) — the stream may have expired",
+            ranked.len()
+        )));
+    };
 
     // missav: segments are names under one directory, bytes already clean TS.
     // sextb: segments are absolute signed URLs on a foreign host, so the table
