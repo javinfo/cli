@@ -88,6 +88,20 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
     }
 
     let Some((provider, result, streams)) = resolved else {
+        // A pinned provider missing a code is the ordinary case — missav carries
+        // nearly everything sextb does — so point at the flag that caused it
+        // rather than repeating the API's own `--providers` wording.
+        if let Some(pinned) = args.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let rest: Vec<&str> = OPEN_PROVIDERS
+                .iter()
+                .copied()
+                .filter(|p| *p != pinned)
+                .collect();
+            bail!(
+                "no {pinned} match for `{code}` — drop `--provider` to try {}, or `javinfo movie {code}` for metadata",
+                rest.join(" then ")
+            );
+        }
         bail!(
             "no HLS streams for `{code}` on {} — try another code or `javinfo movie {code}` for metadata",
             providers.join(" or ")
