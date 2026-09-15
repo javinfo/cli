@@ -202,6 +202,7 @@ javinfo open EBOD-391
 javinfo open EBOD-391 --with vlc             # launch configured player
 javinfo open EBOD-391 --with mpv
 javinfo serve open EBOD-391 --ttl 2          # optional TTL (hours)
+javinfo open SSIS-001 --provider sextb       # ask one provider only
 javinfo open EBOD-391 --json                 # machine-readable
 
 # Daemon lifecycle
@@ -229,6 +230,7 @@ with   vlc (/usr/bin/vlc)
 | `--max-height` | `MAX_HEIGHT` | `1080` |
 | `--bind` | — | `0.0.0.0` |
 | `--ttl` (`open`) | — | none (no expiry) |
+| `--provider` (`open`) | — | try `missav` then `sextb` |
 | `--with` (`open`) | — | print URL only |
 | `--no-start` (`open`) | — | auto-start daemon |
 
