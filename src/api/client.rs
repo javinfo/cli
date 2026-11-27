@@ -38,6 +38,14 @@ struct MovieRequest<'a> {
 
 impl JavinfoClient {
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Result<Self, ApiError> {
+        Self::new_with_proxy(base_url, api_key, None)
+    }
+
+    pub fn new_with_proxy(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        proxy: Option<&str>,
+    ) -> Result<Self, ApiError> {
         let ua = format!("javinfo-cli/{}", env!("CARGO_PKG_VERSION"));
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -51,11 +59,16 @@ impl JavinfoClient {
             HeaderValue::from_static(APP_CATEGORIES),
         );
 
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .default_headers(headers)
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()?;
+            .timeout(REQUEST_TIMEOUT);
+
+        if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+            builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+        }
+
+        let http = builder.build()?;
 
         Ok(Self {
             http,
@@ -66,10 +79,15 @@ impl JavinfoClient {
 
     /// Build from env/config (`JAVINFO_API_KEY` → file).
     pub fn from_config() -> color_eyre::Result<Self> {
+        Self::from_config_with_proxy(None)
+    }
+
+    /// Build from env/config with an optional explicit proxy override.
+    pub fn from_config_with_proxy(proxy: Option<&str>) -> color_eyre::Result<Self> {
         let cfg = Config::load()?;
         let key = cfg.resolve_api_key()?;
         let base = cfg.base_url();
-        Ok(Self::new(base, key)?)
+        Ok(Self::new_with_proxy(base, key, proxy)?)
     }
 
     /// `POST /movie`. `providers` is optional (e.g. `"missav"` or `"fanza,missav"`).

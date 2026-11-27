@@ -23,6 +23,58 @@ pub struct Config {
     /// Used by `javinfo open --with <id>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub players: BTreeMap<String, String>,
+
+    /// Defaults for `javinfo download`.
+    #[serde(default, skip_serializing_if = "DownloadConfig::is_empty")]
+    pub download: DownloadConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadConfig {
+    /// Base output directory (default: `~/Downloads`). Supports leading `~/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+
+    /// Default container format (`mp4` or `mkv`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+
+    /// Default max HLS variant height (default: `1080`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u32>,
+
+    /// Default concurrent segment downloads (default: `8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<usize>,
+
+    /// Default downloader backend (`builtin` or `aria2c`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloader: Option<String>,
+
+    /// Upstream HTTP/HTTPS/SOCKS5 proxy URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+
+    /// Path to `aria2c` executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aria2c_path: Option<String>,
+
+    /// Extra arguments passed to `aria2c`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aria2c_args: Vec<String>,
+}
+
+impl DownloadConfig {
+    pub fn is_empty(&self) -> bool {
+        self.dir.is_none()
+            && self.format.is_none()
+            && self.max_height.is_none()
+            && self.concurrency.is_none()
+            && self.downloader.is_none()
+            && self.proxy.is_none()
+            && self.aria2c_path.is_none()
+            && self.aria2c_args.is_empty()
+    }
 }
 
 impl Config {
@@ -98,6 +150,45 @@ impl Config {
             .trim_end_matches('/')
             .to_string()
     }
+
+    /// Resolve the default download base directory:
+    /// `config.download.dir` (with `~/` expansion) → user Downloads dir (`~/Downloads`) → `.`.
+    pub fn download_dir(&self) -> PathBuf {
+        if let Some(raw) = self
+            .download
+            .dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return expand_tilde(raw);
+        }
+        default_downloads_dir()
+    }
+}
+
+pub fn default_downloads_dir() -> PathBuf {
+    if let Some(dirs) = directories::UserDirs::new() {
+        if let Some(dl) = dirs.download_dir() {
+            return dl.to_path_buf();
+        }
+        return dirs.home_dir().join("Downloads");
+    }
+    PathBuf::from("Downloads")
+}
+
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Some(dirs) = directories::UserDirs::new()
+    {
+        return dirs.home_dir().to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(dirs) = directories::UserDirs::new()
+    {
+        return dirs.home_dir().join(rest);
+    }
+    PathBuf::from(raw)
 }
 
 #[cfg(unix)]
@@ -142,5 +233,33 @@ mpv = "/usr/bin/mpv"
         .unwrap();
         assert_eq!(cfg.players.get("vlc").map(String::as_str), Some("/usr/bin/vlc"));
         assert_eq!(cfg.players.get("mpv").map(String::as_str), Some("/usr/bin/mpv"));
+    }
+
+    #[test]
+    fn parse_download_table() {
+        let cfg: Config = toml::from_str(
+            r#"
+api_key = "jvi_test"
+[download]
+dir = "~/Videos/JAV"
+format = "mkv"
+max_height = 720
+concurrency = 12
+downloader = "aria2c"
+proxy = "socks5h://127.0.0.1:1080"
+aria2c_path = "/usr/bin/aria2c"
+aria2c_args = ["-x", "8", "-s", "8"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.download.dir.as_deref(), Some("~/Videos/JAV"));
+        assert_eq!(cfg.download.format.as_deref(), Some("mkv"));
+        assert_eq!(cfg.download.max_height, Some(720));
+        assert_eq!(cfg.download.concurrency, Some(12));
+        assert_eq!(cfg.download.downloader.as_deref(), Some("aria2c"));
+        assert_eq!(cfg.download.proxy.as_deref(), Some("socks5h://127.0.0.1:1080"));
+        assert_eq!(cfg.download.aria2c_path.as_deref(), Some("/usr/bin/aria2c"));
+        assert_eq!(cfg.download.aria2c_args, vec!["-x", "8", "-s", "8"]);
+        assert!(!cfg.download.is_empty());
     }
 }

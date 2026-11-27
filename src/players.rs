@@ -148,7 +148,7 @@ pub fn known_ids() -> Vec<&'static str> {
     KNOWN.iter().map(|(id, _)| *id).collect()
 }
 
-fn find_on_path(bin: &str) -> Option<PathBuf> {
+pub fn find_on_path(bin: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(bin);

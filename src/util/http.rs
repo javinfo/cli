@@ -7,12 +7,27 @@ pub const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
 pub fn build_client() -> Result<Client> {
-    Client::builder()
-        .timeout(Duration::from_secs(15))
+    build_client_with_proxy(None, Duration::from_secs(15))
+}
+
+/// Build an HTTP/2-capable browser-shaped client with an optional explicit
+/// proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`).
+pub fn build_client_with_proxy(proxy: Option<&str>, timeout: Duration) -> Result<Client> {
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(timeout)
         .user_agent(USER_AGENT)
-        .gzip(true)
+        .gzip(true);
+
+    if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = reqwest::Proxy::all(proxy_url)
+            .wrap_err_with(|| format!("invalid proxy URL `{proxy_url}`"))?;
+        builder = builder.proxy(parsed);
+    }
+
+    builder
         .build()
-        .wrap_err("could not build the HTTP client used for stream proxying")
+        .wrap_err("could not build the HTTP client used for stream requests")
 }
 
 /// Headers a player sends. The upstream CDNs answer a bare client differently

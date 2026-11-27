@@ -73,7 +73,8 @@ Entry: `src/main.rs` → `Cli::parse()` → match on `Commands`.
 |-----|--------|------|
 | `login` | `commands/login.rs` | Save key + optional player scan |
 | `movie <code>` | `commands/movie.rs` | API lookup; no pin by default; optional `--providers` |
-| `status` | `commands/status.rs` | Auth + players + serve daemon overview |
+| `status` | `commands/status.rs` | Auth (+ `/profile` balance/tier/RPM) + players + serve daemon overview |
+| `download` (`dl`) | `commands/download.rs` | Download HLS stream to MP4/MKV + cover + NFO (builtin progress bar or aria2c + proxy) |
 | `nfo` | `commands/nfo.rs` | Scan videos → `/movie` → NFO + artwork (+ optional `--write`) |
 | `serve` / `serve open` / … | `commands/serve.rs` | Daemon lifecycle + open session |
 | `open <code>` | `commands/open.rs` | Alias for `serve open` (auto-start daemon) |
@@ -97,12 +98,20 @@ src/
     types.rs
     error.rs
   commands/         # thin CLI handlers
+    download.rs
     login.rs
     movie.rs
     open.rs
     serve.rs
     status.rs
     nfo.rs
+  download/         # HLS stream downloader (builtin + aria2c relay + ffmpeg mux)
+    mod.rs
+    resolve.rs
+    http.rs
+    builtin.rs
+    aria2c.rs
+    mux.rs
   nfo/              # library NFO + artwork
     run.rs          # concurrent scan pipeline
     write.rs        # Kodi movie XML
@@ -138,6 +147,12 @@ src/
 - Defaults: port **8787**, max height **1080**, bind `0.0.0.0`.
 - Runtime files: `$XDG_RUNTIME_DIR/javinfo/` (fallback `/tmp/javinfo-$UID/`).
 - Sessions do not expire by default; `--ttl <hours>` optional on open.
+
+### Stream download (`download` / `dl`)
+
+- Resolves HLS via `missav` then `sextb` (same `Flavor::master_candidates`, embed-page lifting, `alt_bases` fallback, bounded `TS_NULL_PACKET` `BucketPunish` bridging, and Sextb PNG stripping as `serve`).
+- Saves `<CODE>.mp4` (default) or `<CODE>.mkv`, `poster.jpg`, and `<CODE>.nfo` under `<download.dir>/<CODE>/` (default `~/Downloads/<CODE>/`; respects `[download]` in `config.toml`).
+- **Why `aria2c` uses an ephemeral loopback relay (`download/aria2c.rs`):** Cloudflare WAF on `surrit.com` / `c.surrit.com` rejects `aria2c`'s GnuTLS/HTTP1.1 client with `403`. Routing `aria2c` through `127.0.0.1:0` backed by our HTTP/2 `reqwest` `SegmentFetcher` keeps MissAV, Sextb PNG stripping, `alt_bases` fallback, and `--proxy` working while preserving `aria2c` flags (`-j`, `-x`, `-s`, `--min-split-size`, `--max-overall-download-limit`, `--aria2c-arg`). Pass `--no-proxy=127.0.0.1,localhost` so system proxy env vars never hijack loopback fetches.
 
 ## Coding conventions
 

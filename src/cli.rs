@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
 
 /// javinfo CLI — search, streams, and local tools.
 #[derive(Debug, Parser)]
@@ -44,6 +45,14 @@ pub enum Commands {
     /// Alias for `javinfo serve open <code>`.
     Open(OpenArgs),
 
+    /// Download an HLS stream to MP4 (default) or MKV, with cover image and NFO.
+    ///
+    /// Saves into `<download_dir>/<CODE>/` (default `~/Downloads/<CODE>/`,
+    /// configurable via `[download]` in config.toml). Supports built-in parallel
+    /// downloader (with progress bar + resume) or optional `aria2c`, plus proxy.
+    #[command(visible_alias = "dl")]
+    Download(DownloadArgs),
+
     /// Show auth (key + account profile), configured players, and serve daemon status.
     Status(StatusArgs),
 
@@ -53,6 +62,117 @@ pub enum Commands {
     /// and renames; `--write torrent` also drops torrent/magnet files and
     /// pins provider `javdb`.
     Nfo(NfoArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadFormat {
+    Mp4,
+    Mkv,
+}
+
+impl DownloadFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloaderKind {
+    Builtin,
+    Aria2c,
+}
+
+#[derive(Debug, Parser)]
+pub struct DownloadArgs {
+    /// DVD / product code (e.g. EBOD-391, SSIS-001).
+    pub code: String,
+
+    /// Output container format (`mp4` or `mkv`). Default: `mp4` (or `download.format` in config).
+    #[arg(short = 'f', long = "format", value_enum)]
+    pub format: Option<DownloadFormat>,
+
+    /// Base output directory. Default: `download.dir` in config, else `~/Downloads`.
+    ///
+    /// Saves into `<DIR>/<CODE>/` unless `--no-folder` is passed.
+    #[arg(short = 'o', long = "output", value_name = "DIR", env = "JAVINFO_DOWNLOAD_DIR")]
+    pub output: Option<PathBuf>,
+
+    /// Write files directly into the output directory instead of a `<CODE>/` subfolder.
+    #[arg(long)]
+    pub no_folder: bool,
+
+    /// Prefer HLS variants with height <= this value (default: 1080 or config).
+    #[arg(long, env = "MAX_HEIGHT")]
+    pub max_height: Option<u32>,
+
+    /// Ask one stream provider only (`missav` or `sextb`) instead of trying each.
+    #[arg(long, value_name = "NAME")]
+    pub provider: Option<String>,
+
+    /// Downloader backend (`builtin` or `aria2c`). Default: `builtin` (or config).
+    #[arg(short = 'd', long = "downloader", value_enum)]
+    pub downloader: Option<DownloaderKind>,
+
+    /// Shorthand for `--downloader aria2c`.
+    #[arg(long = "aria2c", conflicts_with = "downloader")]
+    pub use_aria2c: bool,
+
+    /// Concurrent segment downloads (built-in: default 8; aria2c: `-j`).
+    #[arg(short = 'j', long = "concurrency", value_name = "N")]
+    pub concurrency: Option<usize>,
+
+    /// Upstream HTTP/HTTPS/SOCKS5 proxy URL (e.g. `http://127.0.0.1:7890`, `socks5h://127.0.0.1:1080`).
+    #[arg(long = "proxy", value_name = "URL")]
+    pub proxy: Option<String>,
+
+    /// Path to `aria2c` executable (overrides PATH and `download.aria2c_path`).
+    #[arg(long = "aria2c-path", value_name = "PATH")]
+    pub aria2c_path: Option<PathBuf>,
+
+    /// Connections per server for aria2c (`-x`, 1–16).
+    #[arg(long = "aria2c-connections", value_name = "N")]
+    pub aria2c_connections: Option<u8>,
+
+    /// Splits per segment for aria2c (`-s`).
+    #[arg(long = "aria2c-split", value_name = "N")]
+    pub aria2c_split: Option<u8>,
+
+    /// Minimum split size for aria2c (`--min-split-size`, e.g. `1M`).
+    #[arg(long = "aria2c-min-split-size", value_name = "SIZE")]
+    pub aria2c_min_split_size: Option<String>,
+
+    /// Overall download speed limit for aria2c (`--max-overall-download-limit`, e.g. `5M`, `500K`).
+    #[arg(long = "aria2c-limit", value_name = "RATE")]
+    pub aria2c_limit: Option<String>,
+
+    /// Extra argument passed verbatim to `aria2c` (repeatable, e.g. `--aria2c-arg=--retry-wait=3`).
+    #[arg(long = "aria2c-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub aria2c_args: Vec<String>,
+
+    /// Skip downloading the cover image (`poster.jpg`).
+    #[arg(long)]
+    pub no_cover: bool,
+
+    /// Skip writing the Kodi/Jellyfin `.nfo` file.
+    #[arg(long)]
+    pub no_nfo: bool,
+
+    /// Overwrite existing output video file if present.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Keep intermediate `.part/` segment directory after remux.
+    #[arg(long)]
+    pub keep_segments: bool,
+
+    /// Print JSON summary instead of human text (suppresses progress bar).
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

@@ -115,6 +115,16 @@ api_key = "jvi_..."
 [players]
 vlc = "/usr/bin/vlc"
 mpv = "/usr/bin/mpv"
+
+[download]
+# dir = "~/Downloads"           # default output base dir (files saved under <dir>/<CODE>/)
+# format = "mp4"                # "mp4" or "mkv"
+# max_height = 1080             # max HLS variant height
+# concurrency = 8               # parallel segment workers
+# downloader = "builtin"        # "builtin" or "aria2c"
+# proxy = "http://127.0.0.1:7890"
+# aria2c_path = "/usr/bin/aria2c"
+# aria2c_args = ["-x", "8", "-s", "8"]
 ```
 
 `javinfo login` also scans `PATH` for video clients (`vlc`, `mpv`, `ffplay`, `iina`, `celluloid`, `smplayer`) and writes absolute paths under `[players]`. Use `--no-scan-players` to leave that table unchanged.
@@ -148,6 +158,34 @@ master   https://surrit.com/…/playlist.m3u8
 variant  https://surrit.com/…/1280x720/video.m3u8
 …
 ```
+
+### `download` (alias: `dl`)
+
+Download an HLS stream to `.mp4` (default) or `.mkv` via `ffmpeg` (`-c copy`), along with the cover image (`poster.jpg`) and Kodi/Jellyfin metadata (`.nfo`).
+
+By default files are written to `~/Downloads/<CODE>/` (or `download.dir` in `config.toml`):
+
+```text
+~/Downloads/EBOD-391/
+  EBOD-391.mp4
+  EBOD-391.nfo
+  poster.jpg
+```
+
+```bash
+javinfo download EBOD-391                              # mp4 in ~/Downloads/EBOD-391/
+javinfo dl EBOD-391 -f mkv                             # remux to MKV
+javinfo dl EBOD-391 -o /mnt/nas/JAV --max-height 720   # custom dir + height cap
+javinfo dl EBOD-391 --no-folder                        # flat layout (no <CODE>/ subfolder)
+javinfo dl EBOD-391 --proxy socks5h://127.0.0.1:1080   # HTTP/HTTPS/SOCKS5 proxy
+javinfo dl EBOD-391 --aria2c -j 16 --aria2c-limit 10M  # use external aria2c downloader
+javinfo dl EBOD-391 --aria2c --aria2c-arg=--retry-wait=3
+javinfo dl EBOD-391 --no-cover --no-nfo --json
+```
+
+- **Built-in downloader** (default): concurrent HTTP/2 segment fetcher with live progress bar, automatic retries, MissAV `c.surrit.com` / alternate-variant fallback, Sextb PNG-header stripping, and interrupt-safe resume (`.part/` dir is kept on `Ctrl+C` and resumed on re-run).
+- **External `aria2c`** (`--aria2c` or `--downloader aria2c`): runs through an ephemeral in-process loopback relay so MissAV Cloudflare/HTTP2, `alt_bases` fallback, Sextb PNG stripping, and `--proxy` work identically while letting `aria2c` drive concurrency (`-j`), connections (`--aria2c-connections`), splits (`--aria2c-split`, `--aria2c-min-split-size`), speed caps (`--aria2c-limit`), and extra `--aria2c-arg` flags.
+- Requires `ffmpeg` on `PATH` for lossless remuxing.
 
 ### `nfo`
 

@@ -1,3 +1,4 @@
+pub mod download;
 pub mod login;
 pub mod movie;
 pub mod nfo;

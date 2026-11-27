@@ -2,6 +2,7 @@ mod api;
 mod cli;
 mod commands;
 mod config;
+mod download;
 mod nfo;
 mod players;
 mod serve;
@@ -30,6 +31,7 @@ async fn dispatch(command: Commands) -> Result<()> {
         Commands::Movie(args) => commands::movie::run(args).await,
         Commands::Serve(args) => commands::serve::run(args).await,
         Commands::Open(args) => commands::open::run(args).await,
+        Commands::Download(args) => commands::download::run(args).await,
         Commands::Status(args) => commands::status::run(args).await,
         Commands::Nfo(args) => commands::nfo::run(args).await,
     }
