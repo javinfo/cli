@@ -141,6 +141,15 @@ pub struct Streams {
     pub variants: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileResponse {
+    /// Remaining balance in micro-USD (`1_000_000` = `$1.00`).
+    pub balance: i64,
+    pub has_paid: bool,
+    pub rpm: u32,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiErrorBody {
     #[serde(default)]
@@ -251,5 +260,14 @@ mod tests {
         assert_eq!(links[0].name.as_deref(), Some("sukebei"));
         assert!(links[0].magnet.as_deref().unwrap().starts_with("magnet:"));
         assert!(links[0].url.as_deref().unwrap().ends_with(".torrent"));
+    }
+
+    #[test]
+    fn parse_profile_fixture() {
+        let raw = r#"{"balance":1099200,"hasPaid":true,"rpm":60}"#;
+        let resp: ProfileResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(resp.balance, 1_099_200);
+        assert!(resp.has_paid);
+        assert_eq!(resp.rpm, 60);
     }
 }

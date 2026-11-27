@@ -172,14 +172,14 @@ Save API key to local config and scan `PATH` for video clients (see Auth above).
 
 ### `status`
 
-Local overview: API key (source + masked preview), configured players, and serve daemon.
+Local overview: API key (source + masked preview) and account profile (`GET /profile` — balance, tier, RPM), configured players, and serve daemon.
 
 ```bash
 javinfo status
 javinfo status --json
 ```
 
-Does not call the API or print the full key. Daemon section is non-fatal when the process is down (unlike `javinfo serve status`, which errors if nothing is running).
+`/profile` is free (not charged) and non-fatal if unreachable; the full key is never printed. Daemon section is non-fatal when the process is down (unlike `javinfo serve status`, which errors if nothing is running).
 
 ### `serve` / `open`
 

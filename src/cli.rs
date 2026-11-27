@@ -44,7 +44,7 @@ pub enum Commands {
     /// Alias for `javinfo serve open <code>`.
     Open(OpenArgs),
 
-    /// Show local auth, configured players, and serve daemon status.
+    /// Show auth (key + account profile), configured players, and serve daemon status.
     Status(StatusArgs),
 
     /// Scan local videos, pull metadata, write NFO + artwork.

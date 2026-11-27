@@ -9,5 +9,5 @@ pub use client::{JavinfoClient, DEFAULT_BASE_URL};
 pub use error::ApiError;
 #[allow(unused_imports)]
 pub use types::{
-    DownloadLink, MovieExtra, MovieResponse, MovieResult, Streams, TorrentLink,
+    DownloadLink, MovieExtra, MovieResponse, MovieResult, ProfileResponse, Streams, TorrentLink,
 };

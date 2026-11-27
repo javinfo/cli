@@ -2,12 +2,13 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use reqwest::StatusCode;
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::config::Config;
 
 use super::error::ApiError;
-use super::types::{ApiErrorBody, MovieResponse};
+use super::types::{ApiErrorBody, MovieResponse, ProfileResponse};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.javinfo.dev";
 
@@ -92,21 +93,35 @@ impl JavinfoClient {
             .send()
             .await?;
 
-        let status = res.status();
-        let retry_after = res
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse().ok());
-
-        if status == StatusCode::OK {
-            return res
-                .json::<MovieResponse>()
-                .await
-                .map_err(ApiError::from_decode);
-        }
-
-        let body = res.json::<ApiErrorBody>().await.ok();
-        Err(ApiError::from_status(status.as_u16(), body, retry_after))
+        decode_json(res).await
     }
+
+    /// `GET /profile` — free read of balance, paid status, and RPM cap.
+    pub async fn profile(&self) -> Result<ProfileResponse, ApiError> {
+        let url = format!("{}/profile", self.base_url);
+        let res = self
+            .http
+            .get(&url)
+            .header("x-javinfo-key", &self.api_key)
+            .send()
+            .await?;
+
+        decode_json(res).await
+    }
+}
+
+async fn decode_json<T: DeserializeOwned>(res: reqwest::Response) -> Result<T, ApiError> {
+    let status = res.status();
+    let retry_after = res
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok());
+
+    if status == StatusCode::OK {
+        return res.json::<T>().await.map_err(ApiError::from_decode);
+    }
+
+    let body = res.json::<ApiErrorBody>().await.ok();
+    Err(ApiError::from_status(status.as_u16(), body, retry_after))
 }
