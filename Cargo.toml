@@ -1,6 +1,6 @@
 [package]
 name = "javinfo"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 description = "javinfo CLI — search, streams, and local tools"
 license = "MIT"
