@@ -47,6 +47,28 @@ impl Flavor {
             None
         }
     }
+
+    /// Master URLs to try, in preference order.
+    ///
+    /// Bare `surrit.com` is backed by an Alibaba Cloud OSS bucket answering
+    /// uncached fetches with `403 BucketPunish`, while MissAV has been moving
+    /// titles onto `c.surrit.com` (healthy origin). Because bare `surrit.com`
+    /// still returns `200` from Cloudflare edge cache on many master playlists,
+    /// trying `c.surrit.com` first moves migrated titles off the broken origin
+    /// and falls back to the original URL when `c.surrit.com` 404s.
+    pub fn master_candidates(master_url: &str) -> Vec<String> {
+        if let Some(rest) = master_url
+            .strip_prefix("https://surrit.com/")
+            .or_else(|| master_url.strip_prefix("http://surrit.com/"))
+        {
+            vec![
+                format!("https://c.surrit.com/{rest}"),
+                master_url.to_string(),
+            ]
+        } else {
+            vec![master_url.to_string()]
+        }
+    }
 }
 
 #[cfg(test)]
@@ -89,6 +111,10 @@ mod tests {
             Flavor::referer_for("https://surrit.com/abc/1280x720/video.m3u8"),
             Some("https://missav.ws/")
         );
+        assert_eq!(
+            Flavor::referer_for("https://c.surrit.com/abc/1280x720/video.m3u8"),
+            Some("https://missav.ws/")
+        );
         // The turboviplay family, where a foreign Referer comes back `429`.
         assert_eq!(
             Flavor::referer_for("https://cdn.turboviplay.com/data3/a/a.m3u8"),
@@ -101,6 +127,26 @@ mod tests {
         assert_eq!(
             Flavor::referer_for("https://lh3.googleusercontent.com/d/abc=d"),
             None
+        );
+    }
+
+    #[test]
+    fn prefers_c_surrit_before_bare_surrit() {
+        assert_eq!(
+            Flavor::master_candidates("https://surrit.com/abc-123/playlist.m3u8"),
+            vec![
+                "https://c.surrit.com/abc-123/playlist.m3u8",
+                "https://surrit.com/abc-123/playlist.m3u8",
+            ]
+        );
+        // Already on c.surrit.com or another host — untouched.
+        assert_eq!(
+            Flavor::master_candidates("https://c.surrit.com/abc-123/playlist.m3u8"),
+            vec!["https://c.surrit.com/abc-123/playlist.m3u8"]
+        );
+        assert_eq!(
+            Flavor::master_candidates("https://cdn.turboviplay.com/data3/a/a.m3u8"),
+            vec!["https://cdn.turboviplay.com/data3/a/a.m3u8"]
         );
     }
 }

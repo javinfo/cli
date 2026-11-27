@@ -249,6 +249,8 @@ async fn handle_open(state: &AppState, p: OpenParams) -> ControlResponse {
         max_height,
         flavor,
         base: None,
+        alt_bases: Vec::new(),
+        consecutive_gaps: 0,
         segments: Vec::new(),
         created_at: std::time::Instant::now(),
         expires_at: session::ttl_from_hours(p.ttl_hours),

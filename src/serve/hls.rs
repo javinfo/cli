@@ -135,6 +135,40 @@ pub fn count_ts_segments(playlist: &str) -> usize {
     TS_SEG.find_iter(playlist).count()
 }
 
+/// Standard 188-byte MPEG-TS null packet (PID `0x1FFF`, ISO/IEC 13818-1).
+///
+/// Returned only as a bounded skip when every quality variant of an unmigrated
+/// `surrit.com` title returns Alibaba OSS `BucketPunish` for an isolated
+/// evicted segment, so VLC/mpv advance past the 4-second hole instead of
+/// aborting playback or breaking seeks.
+pub const TS_NULL_PACKET: [u8; 188] = {
+    let mut pkt = [0xFFu8; 188];
+    pkt[0] = 0x47;
+    pkt[1] = 0x1F;
+    pkt[2] = 0xFF;
+    pkt[3] = 0x10;
+    pkt
+};
+
+/// True when an upstream 403 body is Alibaba Cloud OSS `BucketPunish`.
+pub fn is_bucket_punish(body: &[u8]) -> bool {
+    body.windows(b"BucketPunish".len())
+        .any(|w| w == b"BucketPunish")
+}
+
+/// Alternate variant base directories from a ranked variant list, preserving
+/// preference order and excluding `primary_base` and duplicates.
+pub fn alt_bases(ranked_variants: &[String], primary_base: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for url in ranked_variants {
+        let dir = dirname(url);
+        if dir != primary_base && !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
 /// Directory portion of a URL (everything up to and including the last `/`).
 pub fn dirname(url: &str) -> String {
     match url.rfind('/') {
@@ -315,5 +349,39 @@ https://lh3.googleusercontent.com/d/183IFbQf2EkYRvZ0lmtbH5VTmwK-du5XG=d\n";
         assert_eq!(segment_index("video137.ts"), Some(137));
         assert_eq!(segment_index("video0.jpeg"), None);
         assert_eq!(segment_index("nope.ts"), None);
+    }
+
+    #[test]
+    fn collects_alt_bases_excluding_primary_and_dupes() {
+        let ranked = vec![
+            "https://surrit.com/id/480p/video.m3u8".to_string(),
+            "https://surrit.com/id/360p/video.m3u8".to_string(),
+            "https://surrit.com/id/720p/video.m3u8".to_string(),
+            "https://surrit.com/id/1080p/video.m3u8".to_string(),
+            "https://surrit.com/id/480p/other.m3u8".to_string(),
+        ];
+        assert_eq!(
+            alt_bases(&ranked, "https://surrit.com/id/720p/"),
+            vec![
+                "https://surrit.com/id/480p/",
+                "https://surrit.com/id/360p/",
+                "https://surrit.com/id/1080p/",
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_oss_bucket_punish_body() {
+        let xml = b"<?xml version=\"1.0\"?><Error><Code>BucketPunish</Code></Error>";
+        assert!(is_bucket_punish(xml));
+        assert!(!is_bucket_punish(b"<html>403 Forbidden</html>"));
+        assert!(!is_bucket_punish(b""));
+    }
+
+    #[test]
+    fn null_packet_is_valid_188_byte_ts_sync() {
+        assert_eq!(TS_NULL_PACKET.len(), 188);
+        assert_eq!(&TS_NULL_PACKET[..4], &[0x47, 0x1F, 0xFF, 0x10]);
+        assert!(TS_NULL_PACKET[4..].iter().all(|&b| b == 0xFF));
     }
 }

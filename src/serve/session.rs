@@ -23,6 +23,12 @@ pub struct Session {
     /// CDN directory for segments (set after first successful playlist resolve).
     /// missav only — sextb segments live off-directory, see `segments`.
     pub base: Option<String>,
+    /// Alternate variant directories (same title, other heights) tried per
+    /// segment when `base` returns 403/404 on an evicted CDN entry.
+    pub alt_bases: Vec<String>,
+    /// Consecutive `BucketPunish` segments skipped with a TS null packet;
+    /// reset to 0 on every real segment so a completely dead stream still fails.
+    pub consecutive_gaps: u8,
     /// Resolved absolute segment URLs, indexed by the N in `videoN.ts`. Empty on
     /// the missav path, which derives each URL from `base` + name instead.
     pub segments: Vec<String>,
@@ -208,6 +214,8 @@ mod tests {
             max_height: 480,
             flavor: Flavor::Missav,
             base: None,
+            alt_bases: vec![],
+            consecutive_gaps: 0,
             segments: vec![],
             created_at: Instant::now(),
             expires_at: Some(Instant::now() - Duration::from_secs(1)),

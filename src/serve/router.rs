@@ -120,11 +120,16 @@ enum PlaylistError {
     Other(color_eyre::eyre::Report),
 }
 
+/// Maximum consecutive `BucketPunish` segments bridged with a 188-byte TS null
+/// packet before surfacing the 403. Lets VLC/mpv glide over isolated evicted
+/// segments on bare `surrit.com` while still failing fast on a dead stream.
+const MAX_CONSECUTIVE_GAPS: u8 = 3;
+
 async fn resolve_playlist(
     state: &AppState,
     token: &str,
 ) -> Result<(String, String, usize, String), PlaylistError> {
-    let (master, max_height, filename, flavor) = {
+    let (master, max_height, filename) = {
         let store = state.sessions.read().await;
         let Some(s) = store.get(token) else {
             return Err(PlaylistError::NotFound);
@@ -133,67 +138,96 @@ async fn resolve_playlist(
             s.master.clone(),
             s.max_height,
             crate::serve::session::playlist_filename(&s.code),
-            s.flavor,
         )
     };
 
-    let referer = Flavor::referer_for(&master);
-    let mut master_txt = fetch_text(&state.client, &master, referer)
-        .await
-        .map_err(PlaylistError::Other)?;
+    let candidates = Flavor::master_candidates(&master);
+    let mut resolved = None;
+    let mut last_err: Option<color_eyre::eyre::Report> = None;
 
-    // sextb hands out embed-page links as often as CDN links; the playlist is
-    // inside the HTML, and the flavor has to be re-read from the resolved URL
-    // because the embed host says nothing about the segments behind it.
-    let mut master = master;
-    let mut flavor = flavor;
-    if !hls::is_playlist(&master_txt) {
-        let found = hls::embedded_playlist(&master_txt)
-            .ok_or_else(|| {
-                PlaylistError::Other(color_eyre::eyre::eyre!(
-                    "{master} is not a playlist and carries no stream link — the stream may have expired"
-                ))
-            })?
-            .to_string();
-        flavor = Flavor::detect(&found);
-        master_txt = fetch_text(&state.client, &found, Flavor::referer_for(&found))
-            .await
-            .map_err(PlaylistError::Other)?;
-        master = found;
-    }
+    'candidates: for cand in candidates {
+        let mut cand_master = cand;
+        let mut master_txt =
+            match fetch_text(&state.client, &cand_master, Flavor::referer_for(&cand_master)).await {
+                Ok(txt) => txt,
+                Err(e) => {
+                    info!(candidate = %cand_master, "master unavailable, trying next: {e}");
+                    last_err = Some(e);
+                    continue;
+                }
+            };
 
-    // Walk the ranked variants: masters advertise heights whose CDN link is
-    // already dead, and the next one down usually plays.
-    let ranked = hls::rank_variants(&master, &master_txt, max_height);
-    let mut attempt = None;
-    for url in &ranked {
-        match fetch_text(&state.client, url, Flavor::referer_for(url)).await {
-            Ok(txt) => {
-                attempt = Some((url.clone(), txt));
-                break;
+        // sextb hands out embed-page links as often as CDN links; the playlist is
+        // inside the HTML, and the flavor has to be re-read from the resolved URL
+        // because the embed host says nothing about the segments behind it.
+        let mut cand_flavor = Flavor::detect(&cand_master);
+        if !hls::is_playlist(&master_txt) {
+            let Some(found) = hls::embedded_playlist(&master_txt).map(str::to_string) else {
+                last_err = Some(color_eyre::eyre::eyre!(
+                    "{cand_master} is not a playlist and carries no stream link — the stream may have expired"
+                ));
+                continue;
+            };
+            cand_flavor = Flavor::detect(&found);
+            match fetch_text(&state.client, &found, Flavor::referer_for(&found)).await {
+                Ok(txt) => {
+                    master_txt = txt;
+                    cand_master = found;
+                }
+                Err(e) => {
+                    info!(candidate = %found, "embedded master unavailable, trying next: {e}");
+                    last_err = Some(e);
+                    continue;
+                }
             }
-            Err(e) => info!(variant = %url, "variant unavailable, trying the next: {e}"),
         }
-    }
-    let Some((variant_url, variant_txt)) = attempt else {
-        return Err(PlaylistError::Other(color_eyre::eyre::eyre!(
-            "no variant of {master} could be fetched ({} tried) — the stream may have expired",
+
+        // Walk the ranked variants: masters advertise heights whose CDN link is
+        // already dead, and the next one down usually plays.
+        let ranked = hls::rank_variants(&cand_master, &master_txt, max_height);
+        for url in &ranked {
+            match fetch_text(&state.client, url, Flavor::referer_for(url)).await {
+                Ok(txt) if hls::is_playlist(&txt) => {
+                    resolved = Some((url.clone(), txt, ranked, cand_flavor));
+                    break 'candidates;
+                }
+                Ok(_) => {
+                    info!(variant = %url, "variant response was not an HLS playlist, trying the next");
+                }
+                Err(e) => info!(variant = %url, "variant unavailable, trying the next: {e}"),
+            }
+        }
+        last_err = Some(color_eyre::eyre::eyre!(
+            "no variant of {cand_master} could be fetched ({} tried) — the stream may have expired",
             ranked.len()
-        )));
+        ));
+    }
+
+    let Some((variant_url, variant_txt, ranked, flavor)) = resolved else {
+        return Err(PlaylistError::Other(last_err.unwrap_or_else(|| {
+            color_eyre::eyre::eyre!("could not resolve playlist {master}")
+        })));
     };
 
     // missav: segments are names under one directory, bytes already clean TS.
+    // Keep the other variant directories from the master so a single evicted
+    // segment on bare `surrit.com` can fall back to another height.
     // sextb: segments are absolute signed URLs on a foreign host, so the table
     // of resolved URLs rides in the session instead of a base directory.
-    let (body, base, segments) = match flavor {
-        Flavor::Missav => (
-            rewrite_segment_names(&variant_txt),
-            Some(hls::dirname(&variant_url)),
-            Vec::new(),
-        ),
+    let (body, base, alt_bases, segments) = match flavor {
+        Flavor::Missav => {
+            let primary = hls::dirname(&variant_url);
+            let alts = hls::alt_bases(&ranked, &primary);
+            (
+                rewrite_segment_names(&variant_txt),
+                Some(primary),
+                alts,
+                Vec::new(),
+            )
+        }
         Flavor::Sextb => {
             let (body, urls) = rewrite_absolute_segments(&variant_txt);
-            (body, None, urls)
+            (body, None, Vec::new(), urls)
         }
     };
 
@@ -203,6 +237,8 @@ async fn resolve_playlist(
             return Err(PlaylistError::NotFound);
         };
         s.base = base;
+        s.alt_bases = alt_bases;
+        s.consecutive_gaps = 0;
         s.segments = segments;
         // `segment()` reads the flavor back out, so an embed-resolved one has to
         // land here or the bodies get handled as missav's.
@@ -213,26 +249,62 @@ async fn resolve_playlist(
     Ok((body, variant_url, segs, filename))
 }
 
+enum SegmentPlan {
+    Missav {
+        primary: String,
+        alts: Vec<String>,
+        had_gaps: bool,
+    },
+    Sextb {
+        url: String,
+    },
+}
+
+fn ts_response(body: Body) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp2t")
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn reset_gaps(state: &AppState, token: &str) {
+    let mut store = state.sessions.write().await;
+    if let Some(s) = store.get_mut(token) {
+        s.consecutive_gaps = 0;
+    }
+}
+
 async fn segment(state: AppState, token: String, file: String) -> Response {
-    let located = {
+    let plan = {
         let store = state.sessions.read().await;
-        store.get(&token).map(|s| match s.flavor {
+        store.get(&token).and_then(|s| match s.flavor {
             // Disguise is name-only: swap the extension back and append to base.
-            Flavor::Missav => (
-                s.base
+            Flavor::Missav => {
+                let upstream_name = file.replacen(".ts", ".jpeg", 1);
+                let primary = s
+                    .base
                     .as_ref()
-                    .map(|base| format!("{base}{}", file.replacen(".ts", ".jpeg", 1))),
-                s.flavor,
-            ),
+                    .map(|base| format!("{base}{upstream_name}"))?;
+                let alts = s
+                    .alt_bases
+                    .iter()
+                    .map(|base| format!("{base}{upstream_name}"))
+                    .collect();
+                Some(SegmentPlan::Missav {
+                    primary,
+                    alts,
+                    had_gaps: s.consecutive_gaps > 0,
+                })
+            }
             // Disguise is a signed absolute URL: look it up by the name's index.
-            Flavor::Sextb => (
-                hls::segment_index(&file).and_then(|i| s.segments.get(i).cloned()),
-                s.flavor,
-            ),
+            Flavor::Sextb => hls::segment_index(&file)
+                .and_then(|i| s.segments.get(i).cloned())
+                .map(|url| SegmentPlan::Sextb { url }),
         })
     };
 
-    let Some((Some(seg_url), flavor)) = located else {
+    let Some(plan) = plan else {
         info!(token = %short(&token), file = %file, "409 no playlist loaded");
         return (
             StatusCode::CONFLICT,
@@ -241,37 +313,141 @@ async fn segment(state: AppState, token: String, file: String) -> Response {
             .into_response();
     };
 
-    // The referer is decided per fetched URL, not per flavor: the segment host is
-    // usually a third one, and a foreign Referer there is answered with `429`.
-    match fetch_bytes(&state.client, &seg_url, Flavor::referer_for(&seg_url)).await {
-        Ok((status, buf)) if status.is_success() => {
-            // sextb wraps each segment in a real PNG; ffmpeg-based players
-            // reject the whole stream unless the header comes off first.
-            let skipped = match flavor {
-                Flavor::Missav => 0,
-                Flavor::Sextb => hls::fake_header_len(&buf),
-            };
-            let buf = buf.slice(skipped..);
-            info!(
-                token = %short(&token),
-                file = %file,
-                kib = format!("{:.0}", buf.len() as f64 / 1024.0),
-                skipped,
-                "SEG 200"
-            );
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "video/mp2t")
-                .body(Body::from(buf))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    match plan {
+        SegmentPlan::Sextb { url } => {
+            // The referer is decided per fetched URL, not per flavor: the segment
+            // host is usually a third one, and a foreign Referer there gets `429`.
+            match fetch_bytes(&state.client, &url, Flavor::referer_for(&url)).await {
+                Ok((status, buf)) if status.is_success() => {
+                    // sextb wraps each segment in a real PNG; ffmpeg-based players
+                    // reject the whole stream unless the header comes off first.
+                    let skipped = hls::fake_header_len(&buf);
+                    let buf = buf.slice(skipped..);
+                    info!(
+                        token = %short(&token),
+                        file = %file,
+                        kib = format!("{:.0}", buf.len() as f64 / 1024.0),
+                        skipped,
+                        "SEG 200"
+                    );
+                    ts_response(Body::from(buf))
+                }
+                Ok((status, _)) => {
+                    info!(token = %short(&token), file = %file, status = status.as_u16(), "SEG");
+                    status.into_response()
+                }
+                Err(e) => {
+                    error!(token = %short(&token), file = %file, "ERR segment {e:#}");
+                    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                }
+            }
         }
-        Ok((status, _)) => {
-            info!(token = %short(&token), file = %file, status = status.as_u16(), "SEG");
-            status.into_response()
-        }
-        Err(e) => {
-            error!(token = %short(&token), file = %file, "ERR segment {e:#}");
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        SegmentPlan::Missav {
+            primary,
+            alts,
+            had_gaps,
+        } => {
+            match fetch_bytes(&state.client, &primary, Flavor::referer_for(&primary)).await {
+                Ok((status, buf)) if status.is_success() => {
+                    if had_gaps {
+                        reset_gaps(&state, &token).await;
+                    }
+                    info!(
+                        token = %short(&token),
+                        file = %file,
+                        kib = format!("{:.0}", buf.len() as f64 / 1024.0),
+                        skipped = 0,
+                        "SEG 200"
+                    );
+                    ts_response(Body::from(buf))
+                }
+                Ok((status, body))
+                    if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) =>
+                {
+                    let mut bucket_punish =
+                        status == StatusCode::FORBIDDEN && hls::is_bucket_punish(&body);
+                    let mut last_status = status;
+
+                    // Bare `surrit.com` segments evicted from CF edge cache hit
+                    // OSS `BucketPunish` on one height while another height is
+                    // still warm in cache. Walk the other variants in order.
+                    for alt_url in &alts {
+                        match fetch_bytes(&state.client, alt_url, Flavor::referer_for(alt_url))
+                            .await
+                        {
+                            Ok((st, buf)) if st.is_success() => {
+                                if had_gaps {
+                                    reset_gaps(&state, &token).await;
+                                }
+                                info!(
+                                    token = %short(&token),
+                                    file = %file,
+                                    kib = format!("{:.0}", buf.len() as f64 / 1024.0),
+                                    alt = true,
+                                    "SEG 200"
+                                );
+                                return ts_response(Body::from(buf));
+                            }
+                            Ok((st, b)) => {
+                                if st == StatusCode::FORBIDDEN && hls::is_bucket_punish(&b) {
+                                    bucket_punish = true;
+                                }
+                                last_status = st;
+                            }
+                            Err(e) => {
+                                info!(
+                                    token = %short(&token),
+                                    file = %file,
+                                    alt_url = %alt_url,
+                                    "alt segment fetch failed: {e}"
+                                );
+                            }
+                        }
+                    }
+
+                    // If every variant is evicted (`BucketPunish`), bridge up to
+                    // MAX_CONSECUTIVE_GAPS isolated holes with a TS null packet so
+                    // VLC advances to the next cached segment instead of aborting.
+                    if bucket_punish {
+                        let gap = {
+                            let mut store = state.sessions.write().await;
+                            store.get_mut(&token).and_then(|s| {
+                                if s.consecutive_gaps < MAX_CONSECUTIVE_GAPS {
+                                    s.consecutive_gaps += 1;
+                                    Some(s.consecutive_gaps)
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        if let Some(gap) = gap {
+                            info!(
+                                token = %short(&token),
+                                file = %file,
+                                gap,
+                                "SEG 200 gap (all variants BucketPunish)"
+                            );
+                            return ts_response(Body::from(hls::TS_NULL_PACKET.as_slice()));
+                        }
+                    }
+
+                    info!(
+                        token = %short(&token),
+                        file = %file,
+                        status = last_status.as_u16(),
+                        "SEG"
+                    );
+                    last_status.into_response()
+                }
+                Ok((status, _)) => {
+                    info!(token = %short(&token), file = %file, status = status.as_u16(), "SEG");
+                    status.into_response()
+                }
+                Err(e) => {
+                    error!(token = %short(&token), file = %file, "ERR segment {e:#}");
+                    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                }
+            }
         }
     }
 }
@@ -297,4 +473,205 @@ fn is_token(token: &str) -> bool {
 
 fn short(token: &str) -> &str {
     &token[..8.min(token.len())]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::session::Session;
+    use std::time::Instant;
+
+    const BUCKET_PUNISH_XML: &str =
+        "<?xml version=\"1.0\"?><Error><Code>BucketPunish</Code></Error>";
+
+    async fn spawn_server(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn make_session(token: &str, master: String, max_height: u32) -> Session {
+        Session {
+            token: token.to_string(),
+            code: "HDKA-326".to_string(),
+            dvd_id: None,
+            title: None,
+            jacket_url: None,
+            provider: Some("missav".to_string()),
+            master,
+            variants: vec![],
+            max_height,
+            flavor: Flavor::Missav,
+            base: None,
+            alt_bases: vec![],
+            consecutive_gaps: 0,
+            segments: vec![],
+            created_at: Instant::now(),
+            expires_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn missav_segment_falls_back_across_variants_and_bridges_bounded_bucket_punish() {
+        let upstream = Router::new()
+            .route(
+                "/id/playlist.m3u8",
+                get(|| async {
+                    "#EXTM3U\n\
+                     #EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=854x480\n\
+                     480p/video.m3u8\n\
+                     #EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1280x720\n\
+                     720p/video.m3u8\n"
+                }),
+            )
+            // 480p playlist is evicted, 720p playlist is still cached.
+            .route(
+                "/id/480p/video.m3u8",
+                get(|| async { (StatusCode::FORBIDDEN, BUCKET_PUNISH_XML) }),
+            )
+            .route(
+                "/id/720p/video.m3u8",
+                get(|| async {
+                    "#EXTM3U\n#EXTINF:4.0,\nvideo0.jpeg\n#EXTINF:4.0,\nvideo1.jpeg\n\
+                     #EXTINF:4.0,\nvideo2.jpeg\n#EXTINF:4.0,\nvideo3.jpeg\n\
+                     #EXTINF:4.0,\nvideo4.jpeg\n#EXTINF:4.0,\nvideo5.jpeg\n\
+                     #EXTINF:4.0,\nvideo6.jpeg\n"
+                }),
+            )
+            // video0: primary 720p hits.
+            .route("/id/720p/video0.jpeg", get(|| async { b"ts-720-0".as_slice() }))
+            // video1: 720p BucketPunish, 480p hits -> fallback rescues it!
+            .route(
+                "/id/720p/video1.jpeg",
+                get(|| async { (StatusCode::FORBIDDEN, BUCKET_PUNISH_XML) }),
+            )
+            .route("/id/480p/video1.jpeg", get(|| async { b"ts-480-1".as_slice() }))
+            // video2..=5: both variants BucketPunish -> first 3 bridged, 4th returns 403.
+            .route(
+                "/id/720p/video2.jpeg",
+                get(|| async { (StatusCode::FORBIDDEN, BUCKET_PUNISH_XML) }),
+            )
+            .route(
+                "/id/480p/video2.jpeg",
+                get(|| async { (StatusCode::FORBIDDEN, BUCKET_PUNISH_XML) }),
+            )
+            .route(
+                "/id/720p/video3.jpeg",
+                get(|| async { (StatusCode::FORBIDDEN, BUCKET_PUNISH_XML) }),
+            )
+            .route(
+                "/id/480p/video3.jpeg",
+                get(|| async { (StatusCode::FORBIDDEN, BUCKET_PUNISH_XML) }),
+            )
+            .route(
+                "/id/720p/video4.jpeg",
+                get(|| async { (StatusCode::FORBIDDEN, BUCKET_PUNISH_XML) }),
+            )
+            .route(
+                "/id/480p/video4.jpeg",
+                get(|| async { (StatusCode::FORBIDDEN, BUCKET_PUNISH_XML) }),
+            )
+            .route(
+                "/id/720p/video5.jpeg",
+                get(|| async { (StatusCode::FORBIDDEN, BUCKET_PUNISH_XML) }),
+            )
+            .route(
+                "/id/480p/video5.jpeg",
+                get(|| async { (StatusCode::FORBIDDEN, BUCKET_PUNISH_XML) }),
+            )
+            // video6: plain non-BucketPunish 403 on both -> must NOT emit null packet.
+            .route(
+                "/id/720p/video6.jpeg",
+                get(|| async { (StatusCode::FORBIDDEN, "<html>WAF</html>") }),
+            )
+            .route(
+                "/id/480p/video6.jpeg",
+                get(|| async { (StatusCode::FORBIDDEN, "<html>WAF</html>") }),
+            );
+
+        let up_base = spawn_server(upstream).await;
+        let client = reqwest::Client::new();
+        let state = AppState::new(client.clone(), 1080, 0, "127.0.0.1".into());
+        let token = "0123456789abcdef0123456789abcdef";
+        state
+            .sessions
+            .write()
+            .await
+            .insert(make_session(token, format!("{up_base}/id/playlist.m3u8"), 480));
+
+        let proxy_base = spawn_server(router(state)).await;
+
+        // 1. Playlist falls through 480p 403 -> 720p 200.
+        let pl = client
+            .get(format!("{proxy_base}/s/{token}/HDKA-326.m3u8"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pl.status(), StatusCode::OK);
+        assert!(pl.text().await.unwrap().contains("video0.ts"));
+
+        // 2. Primary segment hits.
+        let r0 = client
+            .get(format!("{proxy_base}/s/{token}/video0.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), StatusCode::OK);
+        assert_eq!(r0.bytes().await.unwrap().as_ref(), b"ts-720-0");
+
+        // 3. Evicted primary falls back to 480p alt_base.
+        let r1 = client
+            .get(format!("{proxy_base}/s/{token}/video1.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.bytes().await.unwrap().as_ref(), b"ts-480-1");
+
+        // 4. Plain WAF 403 (not BucketPunish) is surfaced directly.
+        let r6 = client
+            .get(format!("{proxy_base}/s/{token}/video6.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r6.status(), StatusCode::FORBIDDEN);
+
+        // 5. Three consecutive all-variant BucketPunish segments are bridged with TS_NULL_PACKET.
+        for seg in ["video2.ts", "video3.ts", "video4.ts"] {
+            let r = client
+                .get(format!("{proxy_base}/s/{token}/{seg}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{seg} should be bridged");
+            assert_eq!(r.bytes().await.unwrap().as_ref(), &hls::TS_NULL_PACKET);
+        }
+
+        // 6. 4th consecutive BucketPunish trips the cap and returns 403.
+        let r5 = client
+            .get(format!("{proxy_base}/s/{token}/video5.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r5.status(), StatusCode::FORBIDDEN);
+
+        // 7. A real segment resets the consecutive gap counter.
+        let r0_again = client
+            .get(format!("{proxy_base}/s/{token}/video0.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r0_again.status(), StatusCode::OK);
+
+        let r2_again = client
+            .get(format!("{proxy_base}/s/{token}/video2.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2_again.status(), StatusCode::OK);
+        assert_eq!(r2_again.bytes().await.unwrap().as_ref(), &hls::TS_NULL_PACKET);
+    }
 }
