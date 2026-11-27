@@ -123,6 +123,7 @@ mpv = "/usr/bin/mpv"
 # concurrency = 8               # parallel segment workers
 # downloader = "builtin"        # "builtin" or "aria2c"
 # proxy = "http://127.0.0.1:7890"
+# segment_fallback = "any-variant" # "any-variant", "same-variant", or "none"
 # aria2c_path = "/usr/bin/aria2c"
 # aria2c_args = ["-x", "8", "-s", "8"]
 ```
@@ -178,13 +179,17 @@ javinfo dl EBOD-391 -f mkv                             # remux to MKV
 javinfo dl EBOD-391 -o /mnt/nas/JAV --max-height 720   # custom dir + height cap
 javinfo dl EBOD-391 --no-folder                        # flat layout (no <CODE>/ subfolder)
 javinfo dl EBOD-391 --proxy socks5h://127.0.0.1:1080   # HTTP/HTTPS/SOCKS5 proxy
+javinfo dl EBOD-391 --segment-fallback same-variant    # any-variant (default), same-variant, none
 javinfo dl EBOD-391 --aria2c -j 16 --aria2c-limit 10M  # use external aria2c downloader
 javinfo dl EBOD-391 --aria2c --aria2c-arg=--retry-wait=3
 javinfo dl EBOD-391 --no-cover --no-nfo --json
 ```
 
-- **Built-in downloader** (default): concurrent HTTP/2 segment fetcher with live progress bar, automatic retries, MissAV `c.surrit.com` / alternate-variant fallback, Sextb PNG-header stripping, and interrupt-safe resume (`.part/` dir is kept on `Ctrl+C` and resumed on re-run).
-- **External `aria2c`** (`--aria2c` or `--downloader aria2c`): runs through an ephemeral in-process loopback relay so MissAV Cloudflare/HTTP2, `alt_bases` fallback, Sextb PNG stripping, and `--proxy` work identically while letting `aria2c` drive concurrency (`-j`), connections (`--aria2c-connections`), splits (`--aria2c-split`, `--aria2c-min-split-size`), speed caps (`--aria2c-limit`), and extra `--aria2c-arg` flags.
+- **Built-in downloader** (default): concurrent HTTP/2 segment fetcher with live progress bar, interrupt-safe resume (`.part/` dir is kept on `Ctrl+C`), and a multi-step recovery ladder when a segment fails:
+  1. Re-queues failed segments to the end of the run and retries the primary variant with backoff (`2s`, `5s`, `15s`).
+  2. Falls back across lazily probed & cached playlists with the same segment count (same variant on sibling `surrit.com`/`c.surrit.com` host first, then other variants on the primary host nearest height preferring higher e.g. `480 -> 720 -> 1080 -> 360`, then other variants on the sibling host). Control with `--segment-fallback=any-variant|same-variant|none`.
+  3. Bridges up to a bounded number of remaining gaps (max 3 consecutive, capped total) and reports `retried_segments`, `substituted_segments`, `bridged_segments`, and `failed_segments` in `--json`.
+- **External `aria2c`** (`--aria2c` or `--downloader aria2c`): runs through an ephemeral in-process loopback relay so MissAV Cloudflare/HTTP2, the segment fallback ladder, Sextb PNG stripping, and `--proxy` work identically while letting `aria2c` drive concurrency (`-j`), connections (`--aria2c-connections`), splits (`--aria2c-split`, `--aria2c-min-split-size`), speed caps (`--aria2c-limit`), and extra `--aria2c-arg` flags.
 - Requires `ffmpeg` on `PATH` for lossless remuxing.
 
 ### `nfo`

@@ -55,6 +55,10 @@ pub struct DownloadConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
 
+    /// Segment fallback policy (`any-variant`, `same-variant`, `none`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_fallback: Option<String>,
+
     /// Path to `aria2c` executable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aria2c_path: Option<String>,
@@ -72,6 +76,7 @@ impl DownloadConfig {
             && self.concurrency.is_none()
             && self.downloader.is_none()
             && self.proxy.is_none()
+            && self.segment_fallback.is_none()
             && self.aria2c_path.is_none()
             && self.aria2c_args.is_empty()
     }

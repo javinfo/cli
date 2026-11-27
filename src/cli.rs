@@ -87,6 +87,18 @@ pub enum DownloaderKind {
     Aria2c,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SegmentFallbackMode {
+    /// Retry primary, then substitute from other variants / mirror hosts.
+    #[default]
+    AnyVariant,
+    /// Retry primary, then allow same-resolution fallback on a sibling host only.
+    SameVariant,
+    /// Retry primary only; do not substitute from other variants or mirror hosts.
+    None,
+}
+
 #[derive(Debug, Parser)]
 pub struct DownloadArgs {
     /// DVD / product code (e.g. EBOD-391, SSIS-001).
@@ -129,6 +141,10 @@ pub struct DownloadArgs {
     /// Upstream HTTP/HTTPS/SOCKS5 proxy URL (e.g. `http://127.0.0.1:7890`, `socks5h://127.0.0.1:1080`).
     #[arg(long = "proxy", value_name = "URL")]
     pub proxy: Option<String>,
+
+    /// Segment fallback policy when a segment fails after retries (`any-variant`, `same-variant`, `none`).
+    #[arg(long = "segment-fallback", value_enum)]
+    pub segment_fallback: Option<SegmentFallbackMode>,
 
     /// Path to `aria2c` executable (overrides PATH and `download.aria2c_path`).
     #[arg(long = "aria2c-path", value_name = "PATH")]

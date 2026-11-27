@@ -1,6 +1,6 @@
 use color_eyre::eyre::{bail, Result};
 
-use crate::cli::{DownloadArgs, DownloadFormat, DownloaderKind};
+use crate::cli::{DownloadArgs, DownloadFormat, DownloaderKind, SegmentFallbackMode};
 use crate::config::{expand_tilde, Config};
 use crate::download::{self, DownloadOptions};
 
@@ -70,6 +70,11 @@ fn build_options(args: DownloadArgs, cfg: &Config) -> Result<DownloadOptions> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let segment_fallback = match args.segment_fallback {
+        Some(mode) => mode,
+        None => parse_config_segment_fallback(dl.segment_fallback.as_deref())?,
+    };
+
     // Config `aria2c_args` first, CLI `--aria2c-arg` second so CLI overrides config.
     let mut aria2c_extra_args = dl.aria2c_args.clone();
     aria2c_extra_args.extend(args.aria2c_args);
@@ -84,6 +89,7 @@ fn build_options(args: DownloadArgs, cfg: &Config) -> Result<DownloadOptions> {
         downloader,
         concurrency,
         proxy,
+        segment_fallback,
         aria2c_path: args.aria2c_path,
         config_aria2c_path: dl.aria2c_path.clone(),
         aria2c_connections: args.aria2c_connections,
@@ -125,6 +131,20 @@ fn parse_config_downloader(raw: Option<&str>) -> Result<DownloaderKind> {
     }
 }
 
+fn parse_config_segment_fallback(raw: Option<&str>) -> Result<SegmentFallbackMode> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(SegmentFallbackMode::AnyVariant),
+        Some(v) if v.eq_ignore_ascii_case("any-variant") => Ok(SegmentFallbackMode::AnyVariant),
+        Some(v) if v.eq_ignore_ascii_case("same-variant") => Ok(SegmentFallbackMode::SameVariant),
+        Some(v) if v.eq_ignore_ascii_case("none") => Ok(SegmentFallbackMode::None),
+        Some(other) => {
+            bail!(
+                "invalid `download.segment_fallback` in config.toml: `{other}` (expected `any-variant`, `same-variant`, or `none`)"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +170,7 @@ max_height = 720
 concurrency = 6
 downloader = "aria2c"
 proxy = "http://127.0.0.1:7890"
+segment_fallback = "same-variant"
 aria2c_args = ["-x", "4"]
 "#,
         )
@@ -163,6 +184,7 @@ aria2c_args = ["-x", "4"]
         assert_eq!(opts.concurrency, 6);
         assert_eq!(opts.output_dir.to_string_lossy(), "/media/jav");
         assert_eq!(opts.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(opts.segment_fallback, SegmentFallbackMode::SameVariant);
         assert_eq!(opts.aria2c_extra_args, vec!["-x", "4"]);
 
         let override_args = parse_dl(&[
@@ -177,12 +199,15 @@ aria2c_args = ["-x", "4"]
             "12",
             "--proxy",
             "socks5h://127.0.0.1:1080",
+            "--segment-fallback",
+            "none",
         ]);
         let opts2 = build_options(override_args, &cfg).unwrap();
         assert_eq!(opts2.format, DownloadFormat::Mp4);
         assert_eq!(opts2.downloader, DownloaderKind::Builtin);
         assert_eq!(opts2.concurrency, 12);
         assert_eq!(opts2.proxy.as_deref(), Some("socks5h://127.0.0.1:1080"));
+        assert_eq!(opts2.segment_fallback, SegmentFallbackMode::None);
     }
 
     #[test]

@@ -29,7 +29,10 @@ use tracing::{debug, error};
 use crate::config::expand_tilde;
 use crate::players::find_on_path;
 
-use super::http::{is_valid_ts_file, segment_filename, segment_path, SegmentFetcher};
+use super::http::{
+    is_completed_segment_file, is_valid_ts_file, segment_filename, segment_path, SegmentFetcher,
+    SegmentReport,
+};
 use super::resolve::SegmentSpec;
 
 #[derive(Debug, Clone)]
@@ -46,6 +49,7 @@ pub struct Aria2cOptions {
 
 pub struct Aria2cStats {
     pub resumed: usize,
+    pub report: SegmentReport,
 }
 
 #[derive(Clone)]
@@ -102,7 +106,10 @@ pub async fn download_segments(
     }
 
     if pending.is_empty() {
-        return Ok(Aria2cStats { resumed });
+        return Ok(Aria2cStats {
+            resumed,
+            report: SegmentReport::default(),
+        });
     }
 
     // Start ephemeral loopback relay on 127.0.0.1:0.
@@ -112,7 +119,7 @@ pub async fn download_segments(
     let addr = listener.local_addr()?;
 
     let relay_state = RelayState {
-        fetcher,
+        fetcher: Arc::clone(&fetcher),
         segments: Arc::new(segments),
     };
     let app = Router::new()
@@ -189,11 +196,11 @@ pub async fn download_segments(
         );
     }
 
-    // Verify all requested segments arrived intact.
+    // Verify all requested segments arrived intact (including intentionally bridged gaps).
     let mut missing = Vec::new();
     for idx in pending {
         let path = segment_path(part_dir, idx);
-        if !is_valid_ts_file(&path) {
+        if !is_completed_segment_file(&path) {
             missing.push(idx);
         }
     }
@@ -205,7 +212,10 @@ pub async fn download_segments(
         );
     }
 
-    Ok(Aria2cStats { resumed })
+    Ok(Aria2cStats {
+        resumed,
+        report: fetcher.relay_report(),
+    })
 }
 
 async fn serve_segment(

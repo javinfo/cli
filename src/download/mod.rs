@@ -17,14 +17,16 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::api::JavinfoClient;
-use crate::cli::{DownloadFormat, DownloaderKind};
+use crate::cli::{DownloadFormat, DownloaderKind, SegmentFallbackMode};
 use crate::nfo::art::write_atomic;
 use crate::nfo::write as nfo_write;
 use crate::util::http::build_client_with_proxy;
 
 use self::aria2c::Aria2cOptions;
 use self::builtin::format_bytes;
-use self::http::{fetch_cover, SegmentFetcher};
+use self::http::{
+    fetch_cover, BridgedSegments, SegmentFetcher, SegmentFetcherConfig, SubstitutedSegment,
+};
 
 const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -39,6 +41,7 @@ pub struct DownloadOptions {
     pub downloader: DownloaderKind,
     pub concurrency: usize,
     pub proxy: Option<String>,
+    pub segment_fallback: SegmentFallbackMode,
     pub aria2c_path: Option<PathBuf>,
     pub config_aria2c_path: Option<String>,
     pub aria2c_connections: Option<u8>,
@@ -65,6 +68,10 @@ pub struct DownloadSummary {
     pub height: Option<u32>,
     pub segments: usize,
     pub resumed_segments: usize,
+    pub retried_segments: usize,
+    pub substituted_segments: Vec<SubstitutedSegment>,
+    pub bridged_segments: BridgedSegments,
+    pub failed_segments: Vec<usize>,
     pub duration_secs: f64,
     pub video_path: String,
     pub video_bytes: u64,
@@ -208,12 +215,10 @@ pub async fn run(opts: &DownloadOptions) -> Result<DownloadSummary> {
             Some(t) => println!("{canonical_code}  {t}"),
             None => println!("{canonical_code}"),
         }
-        let res = hls
-            .height
-            .map(|h| format!("{h}p"))
-            .unwrap_or_else(|| "auto".into());
         println!(
-            "stream  {provider} · {res} · {} segments · {}",
+            "stream  {provider} · {} ({}) · {} segments · {}",
+            hls.variant_label,
+            hls.host,
             hls.segments.len(),
             format_duration(hls.duration_secs)
         );
@@ -242,9 +247,10 @@ pub async fn run(opts: &DownloadOptions) -> Result<DownloadSummary> {
     }
 
     // 4. Download all segments via builtin or aria2c.
-    let fetcher = Arc::new(SegmentFetcher::new(http_client.clone()));
+    let fetcher_cfg = SegmentFetcherConfig::from_resolved(&hls, opts.segment_fallback);
+    let fetcher = Arc::new(SegmentFetcher::with_config(http_client.clone(), fetcher_cfg));
     let segment_count = hls.segments.len();
-    let resumed_segments = match opts.downloader {
+    let (resumed_segments, report) = match opts.downloader {
         DownloaderKind::Builtin => {
             let stats = builtin::download_segments(
                 Arc::clone(&fetcher),
@@ -254,7 +260,7 @@ pub async fn run(opts: &DownloadOptions) -> Result<DownloadSummary> {
                 !opts.json,
             )
             .await?;
-            stats.resumed
+            (stats.resumed, stats.report)
         }
         DownloaderKind::Aria2c => {
             let aria_opts = Aria2cOptions {
@@ -270,7 +276,7 @@ pub async fn run(opts: &DownloadOptions) -> Result<DownloadSummary> {
             let stats =
                 aria2c::download_segments(Arc::clone(&fetcher), hls.segments, &layout.part_dir, &aria_opts)
                     .await?;
-            stats.resumed
+            (stats.resumed, stats.report)
         }
     };
 
@@ -339,6 +345,17 @@ pub async fn run(opts: &DownloadOptions) -> Result<DownloadSummary> {
     };
 
     if !opts.json {
+        if report.retried_segments > 0
+            || !report.substituted_segments.is_empty()
+            || report.bridged_segments.count > 0
+        {
+            println!(
+                "recover {} retried · {} substituted · {} bridged",
+                report.retried_segments,
+                report.substituted_segments.len(),
+                report.bridged_segments.count
+            );
+        }
         println!(
             "video   {} ({})",
             layout.video.display(),
@@ -361,6 +378,10 @@ pub async fn run(opts: &DownloadOptions) -> Result<DownloadSummary> {
         height: hls.height,
         segments: segment_count,
         resumed_segments,
+        retried_segments: report.retried_segments,
+        substituted_segments: report.substituted_segments,
+        bridged_segments: report.bridged_segments,
+        failed_segments: report.failed_segments,
         duration_secs: hls.duration_secs,
         video_path: layout.video.display().to_string(),
         video_bytes,
@@ -590,6 +611,314 @@ mod tests {
                     .unwrap();
             assert!(aria_len > 1000);
         }
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    async fn generate_sized_ts(dir: &Path, ffmpeg: &Path, name: &str, size: &str) -> Vec<u8> {
+        let seg_path = dir.join(name);
+        let status = tokio::process::Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=black:s={size}:d=0.5:r=10"),
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=stereo:d=0.5",
+                "-c:v",
+                "mpeg2video",
+                "-c:a",
+                "aac",
+                "-shortest",
+                "-f",
+                "mpegts",
+            ])
+            .arg(&seg_path)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "ffmpeg failed generating {size} segment");
+        tokio::fs::read(&seg_path).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn e2e_fallback_ladder_substitution_retry_and_bridged_remux() {
+        use axum::http::StatusCode;
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let Some(ffmpeg) = crate::players::find_on_path("ffmpeg") else {
+            return;
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "javinfo-dl-fallback-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        tokio::fs::create_dir_all(&tmp).await.unwrap();
+
+        let ts_480 = generate_sized_ts(&tmp, &ffmpeg, "s480.ts", "64x48").await;
+        let ts_720 = generate_sized_ts(&tmp, &ffmpeg, "s720.ts", "128x72").await;
+
+        let seg2_calls = Arc::new(AtomicUsize::new(0));
+        let seg2_calls_c = Arc::clone(&seg2_calls);
+
+        let b480_a = ts_480.clone();
+        let b480_b = ts_480.clone();
+        let b720_a = ts_720.clone();
+        let b720_b = ts_720.clone();
+        let b720_c = ts_720.clone();
+
+        let master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=600000,RESOLUTION=640x360
+360p/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=854x480
+480p/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720
+720p/video.m3u8
+";
+        let media = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:1
+#EXTINF:0.5,
+video0.jpeg
+#EXTINF:0.5,
+video1.jpeg
+#EXTINF:0.5,
+video2.jpeg
+#EXT-X-ENDLIST
+";
+
+        let app = axum::Router::new()
+            .route("/playlist.m3u8", axum::routing::get(move || async move { master }))
+            .route("/360p/video.m3u8", axum::routing::get(move || async move { media }))
+            .route("/480p/video.m3u8", axum::routing::get(move || async move { media }))
+            .route("/720p/video.m3u8", axum::routing::get(move || async move { media }))
+            // 480p: seg0 ok, seg1 always 403 (rescued by 720p), seg2 transient 403 once then ok (retried)
+            .route(
+                "/480p/video0.jpeg",
+                axum::routing::get(move || {
+                    let b = b480_a.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/480p/video1.jpeg",
+                axum::routing::get(|| async { (StatusCode::FORBIDDEN, "refused") }),
+            )
+            .route(
+                "/480p/video2.jpeg",
+                axum::routing::get(move || {
+                    let c = Arc::clone(&seg2_calls_c);
+                    let b = b480_b.clone();
+                    async move {
+                        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (StatusCode::FORBIDDEN, b"transient".to_vec())
+                        } else {
+                            (StatusCode::OK, b)
+                        }
+                    }
+                }),
+            )
+            // 720p: all segments ok
+            .route(
+                "/720p/video0.jpeg",
+                axum::routing::get(move || {
+                    let b = b720_a.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/720p/video1.jpeg",
+                axum::routing::get(move || {
+                    let b = b720_b.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/720p/video2.jpeg",
+                axum::routing::get(move || {
+                    let b = b720_c.clone();
+                    async move { b }
+                }),
+            )
+            // 360p: all 403 BucketPunish
+            .route(
+                "/360p/video1.jpeg",
+                axum::routing::get(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "<Error><Code>BucketPunish</Code></Error>",
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let hls = resolve::resolve_hls(&client, &format!("http://{addr}/playlist.m3u8"), 480)
+            .await
+            .unwrap();
+        assert_eq!(hls.height, Some(480));
+        // Nearest height preferring higher: 720p before 360p.
+        assert_eq!(hls.fallback_variants[0].label, "720p");
+        assert_eq!(hls.fallback_variants[1].label, "360p");
+
+        // 1. AnyVariant mode: seg1 substituted from 720p, seg2 recovered via deferred retry.
+        let cfg = SegmentFetcherConfig {
+            expected_segments: hls.segments.len(),
+            fallback_variants: hls.fallback_variants.clone(),
+            fallback_mode: SegmentFallbackMode::AnyVariant,
+            deferred_backoff: vec![Duration::from_millis(1); 3],
+            forced_fail_segments: HashSet::new(),
+        };
+        let fetcher = Arc::new(SegmentFetcher::with_config(client.clone(), cfg));
+        let part_any = tmp.join("part-any");
+        prepare_part_dir(&part_any, &hls.variant_url, hls.segments.len())
+            .await
+            .unwrap();
+        let stats = builtin::download_segments(fetcher, &hls.segments, &part_any, 3, false)
+            .await
+            .unwrap();
+        assert_eq!(stats.report.retried_segments, 1);
+        assert_eq!(stats.report.substituted_segments.len(), 1);
+        assert_eq!(stats.report.substituted_segments[0].index, 1);
+        assert_eq!(stats.report.substituted_segments[0].from_variant, "720p");
+        assert_eq!(stats.report.bridged_segments.count, 0);
+
+        let mp4_any = tmp.join("any.mp4");
+        let len_any = mux::remux(&ffmpeg, &part_any, hls.segments.len(), &mp4_any, DownloadFormat::Mp4)
+            .await
+            .unwrap();
+        assert!(len_any > 1000);
+
+        // 2. SameVariant mode: seg1 cannot substitute from 720p -> bridged cleanly;
+        //    remux skips null bridge so seg0 + seg2 both survive.
+        let cfg_same = SegmentFetcherConfig {
+            expected_segments: hls.segments.len(),
+            fallback_variants: hls.fallback_variants.clone(),
+            fallback_mode: SegmentFallbackMode::SameVariant,
+            deferred_backoff: vec![Duration::from_millis(1); 3],
+            forced_fail_segments: HashSet::new(),
+        };
+        let fetcher_same = Arc::new(SegmentFetcher::with_config(client.clone(), cfg_same));
+        let part_same = tmp.join("part-same");
+        prepare_part_dir(&part_same, &hls.variant_url, hls.segments.len())
+            .await
+            .unwrap();
+        let stats_same =
+            builtin::download_segments(fetcher_same, &hls.segments, &part_same, 3, false)
+                .await
+                .unwrap();
+        assert!(stats_same.report.substituted_segments.is_empty());
+        assert_eq!(stats_same.report.bridged_segments.count, 1);
+        assert_eq!(stats_same.report.bridged_segments.indexes, vec![1]);
+
+        let mp4_bridged = tmp.join("bridged.mp4");
+        let len_bridged = mux::remux(
+            &ffmpeg,
+            &part_same,
+            hls.segments.len(),
+            &mp4_bridged,
+            DownloadFormat::Mp4,
+        )
+        .await
+        .unwrap();
+        assert!(len_bridged > 1000);
+        // Verify seg0 + seg2 both survived remux (not truncated at bridged seg1).
+        if let Some(ffprobe) = crate::players::find_on_path("ffprobe") {
+            let probe = tokio::process::Command::new(ffprobe)
+                .args([
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-count_packets",
+                    "-show_entries",
+                    "stream=nb_read_packets",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&mp4_bridged)
+                .output()
+                .await
+                .unwrap();
+            let pkts: usize = String::from_utf8_lossy(&probe.stdout)
+                .trim()
+                .trim_end_matches(',')
+                .parse()
+                .unwrap_or(0);
+            // Each 0.5s @ 10fps segment has 5 frames -> seg0 + seg2 must yield >= 10 frames.
+            assert!(pkts >= 10, "expected >=10 frames across seg0+seg2, got {pkts}");
+        }
+
+        // 3. Forced-fail test hook on seg0 -> rescued via 720p fallback.
+        let mut forced = HashSet::new();
+        forced.insert(0usize);
+        let cfg_hook = SegmentFetcherConfig {
+            expected_segments: hls.segments.len(),
+            fallback_variants: hls.fallback_variants.clone(),
+            fallback_mode: SegmentFallbackMode::AnyVariant,
+            deferred_backoff: vec![Duration::from_millis(1); 3],
+            forced_fail_segments: forced,
+        };
+        let fetcher_hook = Arc::new(SegmentFetcher::with_config(client.clone(), cfg_hook));
+        let part_hook = tmp.join("part-hook");
+        prepare_part_dir(&part_hook, &hls.variant_url, hls.segments.len())
+            .await
+            .unwrap();
+        let stats_hook =
+            builtin::download_segments(fetcher_hook, &hls.segments, &part_hook, 3, false)
+                .await
+                .unwrap();
+        let sub_idxs: Vec<usize> = stats_hook
+            .report
+            .substituted_segments
+            .iter()
+            .map(|s| s.index)
+            .collect();
+        assert_eq!(sub_idxs, vec![0, 1]);
+
+        // 4. Exceeding bounded gap limit (4 consecutive dead segments with fallback=none) aborts.
+        let dead_specs: Vec<resolve::SegmentSpec> = (0..4)
+            .map(|i| resolve::SegmentSpec {
+                index: i,
+                primary_url: format!("http://{addr}/480p/video1.jpeg"),
+                alt_urls: vec![],
+            })
+            .collect();
+        let cfg_dead = SegmentFetcherConfig {
+            expected_segments: dead_specs.len(),
+            fallback_variants: vec![],
+            fallback_mode: SegmentFallbackMode::None,
+            deferred_backoff: vec![Duration::from_millis(1); 2],
+            forced_fail_segments: HashSet::new(),
+        };
+        let fetcher_dead = Arc::new(SegmentFetcher::with_config(client, cfg_dead));
+        let part_dead = tmp.join("part-dead");
+        prepare_part_dir(&part_dead, "http://dead/video.m3u8", dead_specs.len())
+            .await
+            .unwrap();
+        assert!(
+            builtin::download_segments(fetcher_dead, &dead_specs, &part_dead, 2, false)
+                .await
+                .is_err()
+        );
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }

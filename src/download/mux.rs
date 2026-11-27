@@ -9,7 +9,7 @@ use tokio::process::Command;
 use crate::cli::DownloadFormat;
 use crate::players::find_on_path;
 
-use super::http::segment_filename;
+use super::http::{is_null_bridge_file, segment_filename, segment_path};
 
 /// Locate `ffmpeg` on `PATH`. Called upfront before downloading segments so
 /// users never download gigabytes only to discover `ffmpeg` is missing.
@@ -38,10 +38,22 @@ pub async fn remux(
 
     let concat_path = part_dir.join("concat.txt");
     let mut list = String::with_capacity(segment_count * 24);
+    let mut included = 0usize;
     for i in 0..segment_count {
+        // Omit 188-byte TS_NULL_PACKET gap markers from ffmpeg concat: ffmpeg's
+        // concat demuxer aborts on a PAT/PMT-less null packet and would silently
+        // truncate every segment after the gap.
+        let seg = segment_path(part_dir, i);
+        if is_null_bridge_file(&seg) {
+            continue;
+        }
         list.push_str("file '");
         list.push_str(&segment_filename(i));
         list.push_str("'\n");
+        included += 1;
+    }
+    if included == 0 {
+        bail!("no media segments available to remux in {}", part_dir.display());
     }
     tokio::fs::write(&concat_path, &list)
         .await
