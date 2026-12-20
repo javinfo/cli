@@ -291,9 +291,9 @@ impl SegmentFetcher {
         for attempt in 0..2u32 {
             let effective_url = self.host_state.rewrite_url(&seg.primary_url);
             match self.fetch_once_with(&effective_url, &mut fetch).await {
-                FetchOnce::Body(buf) => {
+                FetchOnce::Body { bytes, .. } => {
                     return Ok(PrimaryHit {
-                        bytes: strip_disguise(buf),
+                        bytes: strip_disguise(bytes),
                         retried: attempt > 0,
                     });
                 }
@@ -387,6 +387,40 @@ impl SegmentFetcher {
         initial_bridgeable: bool,
         initial_hard_missing: bool,
     ) -> DeferredOutcome {
+        let playlist_client = self.client.clone();
+        let seg_client = self.client.clone();
+        self.fetch_deferred_inner_with(
+            seg,
+            initial_bucket_punish,
+            initial_bridgeable,
+            initial_hard_missing,
+            move |url| {
+                let client = playlist_client.clone();
+                async move { fetch_text(&client, &url, Flavor::referer_for(&url)).await }
+            },
+            move |url| {
+                let client = seg_client.clone();
+                async move { fetch_bytes_with_retry_after(&client, &url, Flavor::referer_for(&url)).await }
+            },
+        )
+        .await
+    }
+
+    async fn fetch_deferred_inner_with<P, PFut, F, FFut>(
+        &self,
+        seg: &SegmentSpec,
+        initial_bucket_punish: bool,
+        initial_bridgeable: bool,
+        initial_hard_missing: bool,
+        mut fetch_playlist: P,
+        mut fetch_seg: F,
+    ) -> DeferredOutcome
+    where
+        P: FnMut(String) -> PFut,
+        PFut: std::future::Future<Output = Result<String>>,
+        F: FnMut(String) -> FFut,
+        FFut: std::future::Future<Output = Result<(StatusCode, Option<u64>, Bytes)>>,
+    {
         let mut bucket_punish = initial_bucket_punish;
         let mut bridgeable = initial_bridgeable || initial_bucket_punish;
         let mut last_err = eyre!("segment {} failed ({})", seg.index, seg.primary_url);
@@ -414,14 +448,14 @@ impl SegmentFetcher {
                     tokio::time::sleep(wait).await;
                 }
                 let effective_url = self.host_state.rewrite_url(&seg.primary_url);
-                match self.fetch_once(&effective_url).await {
-                    FetchOnce::Body(buf) => {
+                match self.fetch_once_with(&effective_url, &mut fetch_seg).await {
+                    FetchOnce::Body { bytes, .. } => {
                         debug!(
                             seg = seg.index,
                             attempt = attempt + 1,
                             "segment recovered on primary retry"
                         );
-                        return DeferredOutcome::RetriedPrimary(strip_disguise(buf));
+                        return DeferredOutcome::RetriedPrimary(strip_disguise(bytes));
                     }
                     FetchOnce::NotAvailable { status, body } => {
                         bridgeable = true;
@@ -473,27 +507,36 @@ impl SegmentFetcher {
                     continue;
                 }
 
-                let Some(alt_urls) = self.probe_fallback(fb).await else {
+                let Some(alt_urls) = self.probe_fallback_with(fb, &mut fetch_playlist).await else {
                     continue;
                 };
                 let Some(alt_url) = alt_urls.get(seg.index) else {
                     continue;
                 };
 
-                match self.fetch_alt_url(alt_url).await {
-                    AltFetch::Body(buf) => {
+                match self.fetch_alt_url_with(alt_url, &mut fetch_seg).await {
+                    AltFetch::Body {
+                        bytes,
+                        url: winning_url,
+                    } => {
+                        let host = if winning_url == *alt_url {
+                            fb.meta.host.clone()
+                        } else {
+                            host_of(&winning_url)
+                        };
                         debug!(
                             seg = seg.index,
                             from_variant = %fb.meta.label,
-                            host = %fb.meta.host,
+                            host = %host,
                             "rescued segment from fallback variant"
                         );
                         return DeferredOutcome::Substituted {
-                            bytes: strip_disguise(buf),
+                            bytes: strip_disguise(bytes),
                             from_variant: fb.meta.label.clone(),
-                            host: fb.meta.host.clone(),
+                            host,
                         };
                     }
+                    AltFetch::Skipped => continue,
                     AltFetch::NotAvailable { status, body } => {
                         bridgeable = true;
                         if status == StatusCode::FORBIDDEN && hls::is_bucket_punish(&body) {
@@ -519,15 +562,20 @@ impl SegmentFetcher {
                     if self.host_state.is_c_surrit_blocked() && is_c_surrit(alt_url) {
                         continue;
                     }
-                    match self.fetch_alt_url(alt_url).await {
-                        AltFetch::Body(buf) => {
-                            debug!(seg = seg.index, alt = %alt_url, "rescued segment from alt url");
+                    match self.fetch_alt_url_with(alt_url, &mut fetch_seg).await {
+                        AltFetch::Body {
+                            bytes,
+                            url: winning_url,
+                        } => {
+                            let host = host_of(&winning_url);
+                            debug!(seg = seg.index, alt = %winning_url, "rescued segment from alt url");
                             return DeferredOutcome::Substituted {
-                                bytes: strip_disguise(buf),
-                                from_variant: variant_label(None, alt_url),
-                                host: host_of(alt_url),
+                                bytes: strip_disguise(bytes),
+                                from_variant: variant_label(None, &winning_url),
+                                host,
                             };
                         }
+                        AltFetch::Skipped => continue,
                         AltFetch::NotAvailable { status, body } => {
                             bridgeable = true;
                             if status == StatusCode::FORBIDDEN && hls::is_bucket_punish(&body) {
@@ -658,13 +706,20 @@ impl SegmentFetcher {
         }
     }
 
-    async fn probe_fallback<'a>(&self, fb: &'a CachedFallback) -> Option<&'a [String]> {
+    async fn probe_fallback_with<'a, P, PFut>(
+        &self,
+        fb: &'a CachedFallback,
+        fetch_playlist: &mut P,
+    ) -> Option<&'a [String]>
+    where
+        P: FnMut(String) -> PFut,
+        PFut: std::future::Future<Output = Result<String>>,
+    {
         let cached = fb
             .urls
             .get_or_init(|| async {
                 let url = &fb.meta.playlist_url;
-                let referer = Flavor::referer_for(url);
-                match fetch_text(&self.client, url, referer).await {
+                match fetch_playlist(url.clone()).await {
                     Ok(txt) if hls::is_playlist(&txt) => {
                         match parse_media_playlist(url, &txt) {
                             Ok((_, segs))
@@ -722,12 +777,30 @@ impl SegmentFetcher {
         cached.as_deref()
     }
 
-    async fn fetch_alt_url(&self, url: &str) -> AltFetch {
+    async fn fetch_alt_url_with<F, Fut>(&self, url: &str, fetch: &mut F) -> AltFetch
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<(StatusCode, Option<u64>, Bytes)>>,
+    {
+        if is_c_surrit(url) && self.host_state.is_c_surrit_blocked() {
+            return AltFetch::Skipped;
+        }
+        let mut target = url.to_string();
         let mut last_err = eyre!("failed to fetch {url}");
         for attempt in 0..2u32 {
-            let effective_url = self.host_state.rewrite_url(url);
-            match self.fetch_once(&effective_url).await {
-                FetchOnce::Body(buf) => return AltFetch::Body(buf),
+            // Do NOT apply `host_state.rewrite_url` here: callers pass the explicit
+            // sibling/alternate host URL so host preference never folds it back onto
+            // the host that just failed.
+            match self.fetch_once_with(&target, &mut *fetch).await {
+                FetchOnce::Body {
+                    bytes,
+                    url: winning_url,
+                } => {
+                    return AltFetch::Body {
+                        bytes,
+                        url: winning_url,
+                    };
+                }
                 FetchOnce::NotAvailable { status, body } => {
                     return AltFetch::NotAvailable { status, body };
                 }
@@ -738,6 +811,12 @@ impl SegmentFetcher {
                 } => {
                     last_err = err;
                     if attempt == 0 {
+                        if is_c_surrit(&target) && self.host_state.is_c_surrit_blocked() {
+                            match sibling_surrit_url(&target) {
+                                Some(bare) => target = bare,
+                                None => return AltFetch::Err(last_err),
+                            }
+                        }
                         let delay = if is_429 {
                             retry_after_delay(retry_after, 1, 0)
                         } else {
@@ -750,15 +829,6 @@ impl SegmentFetcher {
             }
         }
         AltFetch::Err(last_err)
-    }
-
-    async fn fetch_once(&self, url: &str) -> FetchOnce {
-        let client = self.client.clone();
-        self.fetch_once_with(url, move |u| {
-            let client = client.clone();
-            async move { fetch_bytes_with_retry_after(&client, &u, Flavor::referer_for(&u)).await }
-        })
-        .await
     }
 
     async fn fetch_once_with<F, Fut>(&self, url: &str, mut fetch: F) -> FetchOnce
@@ -775,7 +845,10 @@ impl SegmentFetcher {
                         is_429: false,
                     }
                 } else {
-                    FetchOnce::Body(body)
+                    FetchOnce::Body {
+                        bytes: body,
+                        url: url.to_string(),
+                    }
                 }
             }
             Ok((StatusCode::TOO_MANY_REQUESTS, _, _)) if is_c_surrit(url) => {
@@ -791,7 +864,10 @@ impl SegmentFetcher {
                                     is_429: false,
                                 }
                             } else {
-                                FetchOnce::Body(body)
+                                FetchOnce::Body {
+                                    bytes: body,
+                                    url: bare,
+                                }
                             }
                         }
                         Ok((status, _, body))
@@ -856,7 +932,7 @@ impl SegmentFetcher {
 }
 
 enum FetchOnce {
-    Body(Bytes),
+    Body { bytes: Bytes, url: String },
     NotAvailable { status: StatusCode, body: Bytes },
     Retryable {
         err: color_eyre::eyre::Report,
@@ -882,8 +958,9 @@ pub fn retry_after_delay(
 }
 
 enum AltFetch {
-    Body(Bytes),
+    Body { bytes: Bytes, url: String },
     NotAvailable { status: StatusCode, body: Bytes },
+    Skipped,
     Err(color_eyre::eyre::Report),
 }
 
@@ -938,14 +1015,20 @@ pub fn cover_candidates(
     out
 }
 
-fn is_valid_cover_response(content_type: Option<&str>, body: &[u8]) -> bool {
+pub(crate) fn is_valid_cover_response(content_type: Option<&str>, body: &[u8]) -> bool {
     if body.len() < MIN_COVER_BYTES {
         return false;
     }
     match content_type.map(|s| s.to_ascii_lowercase()) {
         Some(ct) => ct.contains("image") || ct.contains("octet-stream"),
-        None => true,
+        None => !looks_like_markup_or_json(body),
     }
+}
+
+fn looks_like_markup_or_json(body: &[u8]) -> bool {
+    let stripped = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
+    let first = stripped.iter().copied().find(|b| !b.is_ascii_whitespace());
+    matches!(first, Some(b'<' | b'{' | b'['))
 }
 
 /// Download a cover image by trying candidate URLs in order, rejecting HTML/JSON
@@ -1645,6 +1728,231 @@ mod tests {
             format!("http://{addr}/tiny.jpg"),
         ];
         assert!(fetch_cover_candidates(&Client::new(), &bad_only).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn c_surrit_primary_404_and_403_fall_back_to_bare_sibling() {
+        for status in [StatusCode::NOT_FOUND, StatusCode::FORBIDDEN] {
+            let fallbacks = vec![FallbackVariant {
+                label: "720p".into(),
+                height: Some(720),
+                host: "surrit.com".into(),
+                playlist_url: "https://surrit.com/id/720p/video.m3u8".into(),
+                same_variant: true,
+            }];
+            let cfg = SegmentFetcherConfig {
+                initial_prefer_c_surrit: true,
+                ..fast_config(1, fallbacks)
+            };
+            let fetcher = SegmentFetcher::with_config(Client::new(), cfg);
+            let seen = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+            let seg = SegmentSpec {
+                index: 0,
+                primary_url: "https://c.surrit.com/id/720p/video0.jpeg".into(),
+                alt_urls: vec![],
+            };
+            let seen_c = Arc::clone(&seen);
+            let outcome = fetcher
+                .fetch_deferred_inner_with(
+                    &seg,
+                    false,
+                    true,
+                    status == StatusCode::NOT_FOUND,
+                    |_url| async move { Ok("#EXTM3U\n#EXTINF:4.0,\nvideo0.jpeg\n".to_string()) },
+                    move |url| {
+                        let seen_c = Arc::clone(&seen_c);
+                        async move {
+                            seen_c.lock().await.push(url.clone());
+                            if url.starts_with("https://c.surrit.com/") {
+                                Ok((status, None, Bytes::from_static(b"missing")))
+                            } else {
+                                Ok((StatusCode::OK, None, Bytes::from(valid_ts(0x42))))
+                            }
+                        }
+                    },
+                )
+                .await;
+
+            match outcome {
+                DeferredOutcome::Substituted {
+                    bytes,
+                    from_variant,
+                    host,
+                } => {
+                    assert_eq!(bytes.as_ref(), valid_ts(0x42).as_slice());
+                    assert_eq!(from_variant, "720p");
+                    assert_eq!(host, "surrit.com");
+                }
+                _ => panic!("expected bare surrit.com substitution for HTTP {status}"),
+            }
+            let urls = seen.lock().await;
+            assert!(
+                urls.iter().any(|u| u == "https://surrit.com/id/720p/video0.jpeg"),
+                "expected bare surrit.com fetch in {urls:?}"
+            );
+            assert_eq!(urls.last().map(String::as_str), Some("https://surrit.com/id/720p/video0.jpeg"));
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_surrit_first_hard_403_falls_back_to_c_surrit_sibling() {
+        let fallbacks = vec![FallbackVariant {
+            label: "720p".into(),
+            height: Some(720),
+            host: "c.surrit.com".into(),
+            playlist_url: "https://c.surrit.com/id/720p/video.m3u8".into(),
+            same_variant: true,
+        }];
+        let cfg = SegmentFetcherConfig {
+            initial_prefer_c_surrit: false,
+            ..fast_config(1, fallbacks)
+        };
+        let fetcher = SegmentFetcher::with_config(Client::new(), cfg);
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seg = SegmentSpec {
+            index: 0,
+            primary_url: "https://surrit.com/id/720p/video0.jpeg".into(),
+            alt_urls: vec![],
+        };
+        let seen_c = Arc::clone(&seen);
+        let outcome = fetcher
+            .fetch_deferred_inner_with(
+                &seg,
+                true,
+                true,
+                true,
+                |_url| async move { Ok("#EXTM3U\n#EXTINF:4.0,\nvideo0.jpeg\n".to_string()) },
+                move |url| {
+                    let seen_c = Arc::clone(&seen_c);
+                    async move {
+                        seen_c.lock().await.push(url.clone());
+                        if url.starts_with("https://surrit.com/") {
+                            Ok((
+                                StatusCode::FORBIDDEN,
+                                None,
+                                Bytes::from_static(b"<Error><Code>BucketPunish</Code></Error>"),
+                            ))
+                        } else {
+                            Ok((StatusCode::OK, None, Bytes::from(valid_ts(0x99))))
+                        }
+                    }
+                },
+            )
+            .await;
+
+        assert!(!fetcher.host_state.prefers_c_surrit());
+        match outcome {
+            DeferredOutcome::Substituted {
+                bytes,
+                from_variant,
+                host,
+            } => {
+                assert_eq!(bytes.as_ref(), valid_ts(0x99).as_slice());
+                assert_eq!(from_variant, "720p");
+                assert_eq!(host, "c.surrit.com");
+            }
+            _ => panic!("expected c.surrit.com substitution on first bare hard 403"),
+        }
+        assert_eq!(
+            *seen.lock().await,
+            vec![
+                "https://surrit.com/id/720p/video0.jpeg",
+                "https://c.surrit.com/id/720p/video0.jpeg",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn alt_fetch_skips_blocked_c_surrit_and_reports_winning_bare_host_on_429() {
+        let fallbacks = vec![FallbackVariant {
+            label: "720p".into(),
+            height: Some(720),
+            host: "c.surrit.com".into(),
+            playlist_url: "https://c.surrit.com/id/720p/video.m3u8".into(),
+            same_variant: false,
+        }];
+        let cfg = SegmentFetcherConfig {
+            initial_prefer_c_surrit: true,
+            ..fast_config(1, fallbacks)
+        };
+        let fetcher = SegmentFetcher::with_config(Client::new(), cfg);
+        let seg = SegmentSpec {
+            index: 0,
+            primary_url: "https://c.surrit.com/id/480p/video0.jpeg".into(),
+            alt_urls: vec![],
+        };
+        let outcome = fetcher
+            .fetch_deferred_inner_with(
+                &seg,
+                false,
+                true,
+                true,
+                |_url| async move { Ok("#EXTM3U\n#EXTINF:4.0,\nvideo0.jpeg\n".to_string()) },
+                |url| async move {
+                    if url.contains("/480p/") {
+                        Ok((StatusCode::NOT_FOUND, None, Bytes::new()))
+                    } else if url == "https://c.surrit.com/id/720p/video0.jpeg" {
+                        Ok((StatusCode::TOO_MANY_REQUESTS, None, Bytes::new()))
+                    } else {
+                        Ok((StatusCode::OK, None, Bytes::from(valid_ts(0x77))))
+                    }
+                },
+            )
+            .await;
+
+        assert!(fetcher.host_state.is_c_surrit_blocked());
+        match outcome {
+            DeferredOutcome::Substituted {
+                bytes,
+                from_variant,
+                host,
+            } => {
+                assert_eq!(bytes.as_ref(), valid_ts(0x77).as_slice());
+                assert_eq!(from_variant, "720p");
+                assert_eq!(host, "surrit.com");
+            }
+            _ => panic!("expected winning bare surrit.com host after alt 429"),
+        }
+
+        let called = Arc::new(AtomicUsize::new(0));
+        let called_c = Arc::clone(&called);
+        let skipped = fetcher
+            .fetch_alt_url_with("https://c.surrit.com/id/720p/video1.jpeg", &mut move |_u| {
+                let called_c = Arc::clone(&called_c);
+                async move {
+                    called_c.fetch_add(1, Ordering::SeqCst);
+                    Ok((StatusCode::OK, None, Bytes::from(valid_ts(0x01))))
+                }
+            })
+            .await;
+        assert!(matches!(skipped, AltFetch::Skipped));
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn valid_cover_response_rejects_markup_and_json_without_content_type() {
+        let mut html = b"  \n<html>error</html>".to_vec();
+        html.resize(600, b' ');
+        assert!(!is_valid_cover_response(None, &html));
+
+        let mut xml = b"<?xml version=\"1.0\"?><Error/>".to_vec();
+        xml.resize(600, b' ');
+        assert!(!is_valid_cover_response(None, &xml));
+
+        let mut json_obj = b"{\"error\":\"not found\"}".to_vec();
+        json_obj.resize(600, b' ');
+        assert!(!is_valid_cover_response(None, &json_obj));
+
+        let mut json_arr = b"  [{\"err\":1}]".to_vec();
+        json_arr.resize(600, b' ');
+        assert!(!is_valid_cover_response(None, &json_arr));
+
+        let mut bom_html = b"\xEF\xBB\xBF<!doctype html>".to_vec();
+        bom_html.resize(600, b' ');
+        assert!(!is_valid_cover_response(None, &bom_html));
+
+        assert!(!is_valid_cover_response(None, &[0xFFu8; 511]));
+        assert!(is_valid_cover_response(None, &[0xFFu8; 512]));
     }
 
     #[test]

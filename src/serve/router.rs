@@ -204,6 +204,10 @@ async fn resolve_playlist(
                         .filter(|line| !line.is_empty() && !line.starts_with('#'))
                         .map(|line| hls::resolve_url(url, &base_dir, line))
                         .collect();
+                    if seg_urls.is_empty() {
+                        info!(variant = %url, "variant playlist has no segments, trying the next");
+                        continue;
+                    }
                     if canary_probe(&state.client, &seg_urls).await {
                         resolved = Some((url.clone(), txt, ranked, cand_flavor));
                         break 'candidates;
@@ -401,14 +405,13 @@ where
         while i < queue.len() {
             let raw_url = queue[i].clone();
             i += 1;
-            let cand_url = host_state.rewrite_url(&raw_url);
-            if !tried.insert(cand_url.clone()) {
+            if is_c_surrit(&raw_url) && host_state.is_c_surrit_blocked() {
                 continue;
             }
-            if is_c_surrit(&cand_url) && host_state.is_c_surrit_blocked() {
+            if !tried.insert(raw_url.clone()) {
                 continue;
             }
-            match fetch(cand_url.clone()).await {
+            match fetch(raw_url.clone()).await {
                 Ok((st, buf)) if st.is_success() => {
                     if had_gaps {
                         reset_gaps(state, token).await;
@@ -422,15 +425,15 @@ where
                     );
                     return ts_response(Body::from(buf));
                 }
-                Ok((StatusCode::TOO_MANY_REQUESTS, _)) if is_c_surrit(&cand_url) => {
+                Ok((StatusCode::TOO_MANY_REQUESTS, _)) if is_c_surrit(&raw_url) => {
                     host_state.record_c_surrit_429();
                     info!(
                         token = %short(token),
                         file = %file,
-                        url = %cand_url,
+                        url = %raw_url,
                         "c.surrit.com fallback returned 429; locking off"
                     );
-                    if let Some(bare) = sibling_surrit_url(&cand_url)
+                    if let Some(bare) = sibling_surrit_url(&raw_url)
                         && !tried.contains(&bare)
                     {
                         queue.insert(i, bare);
@@ -440,7 +443,7 @@ where
                 Ok((st, b)) => {
                     if st == StatusCode::FORBIDDEN && hls::is_hard_origin_missing(&b) {
                         hard_missing = true;
-                        if is_bare_surrit(&cand_url) {
+                        if is_bare_surrit(&raw_url) {
                             host_state.record_bare_hard_403();
                         }
                     }
@@ -450,7 +453,7 @@ where
                     info!(
                         token = %short(token),
                         file = %file,
-                        alt_url = %cand_url,
+                        alt_url = %raw_url,
                         "alt segment fetch failed: {e}"
                     );
                 }
@@ -947,6 +950,152 @@ mod tests {
             *seen.lock().await,
             vec!["https://surrit.com/id/720p/video1.jpeg"]
         );
+    }
+
+    #[tokio::test]
+    async fn c_surrit_primary_404_and_403_fall_back_to_bare_sibling() {
+        for status in [StatusCode::NOT_FOUND, StatusCode::FORBIDDEN] {
+            let client = reqwest::Client::new();
+            let state = AppState::new(client, 1080, 0, "127.0.0.1".into());
+            let token = "22222222222222222222222222222222";
+            state.sessions.write().await.insert(make_session(
+                token,
+                "https://c.surrit.com/id/playlist.m3u8".into(),
+                720,
+            ));
+
+            let host_state = Arc::new(SurritHostState::new(true));
+            let seen = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+            let seen_c = Arc::clone(&seen);
+            let resp = fetch_missav_segment(
+                &state,
+                token,
+                "video0.ts",
+                MissavPlan {
+                    primary: "https://c.surrit.com/id/720p/video0.jpeg".into(),
+                    alts: vec![],
+                    had_gaps: false,
+                    host_state: Arc::clone(&host_state),
+                },
+                move |url| {
+                    let seen_c = Arc::clone(&seen_c);
+                    async move {
+                        seen_c.lock().await.push(url.clone());
+                        if url.starts_with("https://c.surrit.com/") {
+                            Ok((status, bytes::Bytes::from_static(b"missing")))
+                        } else {
+                            Ok((StatusCode::OK, bytes::Bytes::from_static(b"bare-rescue")))
+                        }
+                    }
+                },
+            )
+            .await;
+
+            assert_eq!(resp.status(), StatusCode::OK, "status={status}");
+            let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(body.as_ref(), b"bare-rescue");
+            assert_eq!(
+                *seen.lock().await,
+                vec![
+                    "https://c.surrit.com/id/720p/video0.jpeg",
+                    "https://surrit.com/id/720p/video0.jpeg",
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_surrit_first_hard_403_falls_back_to_c_surrit_sibling() {
+        let client = reqwest::Client::new();
+        let state = AppState::new(client, 1080, 0, "127.0.0.1".into());
+        let token = "33333333333333333333333333333333";
+        state.sessions.write().await.insert(make_session(
+            token,
+            "https://surrit.com/id/playlist.m3u8".into(),
+            720,
+        ));
+
+        let host_state = Arc::new(SurritHostState::new(false));
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_c = Arc::clone(&seen);
+        let resp = fetch_missav_segment(
+            &state,
+            token,
+            "video0.ts",
+            MissavPlan {
+                primary: "https://surrit.com/id/720p/video0.jpeg".into(),
+                alts: vec![],
+                had_gaps: false,
+                host_state: Arc::clone(&host_state),
+            },
+            move |url| {
+                let seen_c = Arc::clone(&seen_c);
+                async move {
+                    seen_c.lock().await.push(url.clone());
+                    if url.starts_with("https://surrit.com/") {
+                        Ok((
+                            StatusCode::FORBIDDEN,
+                            bytes::Bytes::from_static(BUCKET_PUNISH_XML.as_bytes()),
+                        ))
+                    } else {
+                        Ok((StatusCode::OK, bytes::Bytes::from_static(b"c-rescue")))
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!host_state.prefers_c_surrit());
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(body.as_ref(), b"c-rescue");
+        assert_eq!(
+            *seen.lock().await,
+            vec![
+                "https://surrit.com/id/720p/video0.jpeg",
+                "https://c.surrit.com/id/720p/video0.jpeg",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_playlist_skips_empty_variant_before_canary() {
+        let upstream = Router::new()
+            .route(
+                "/id/playlist.m3u8",
+                get(|| async {
+                    "#EXTM3U\n\
+                     #EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1280x720\n\
+                     720p/video.m3u8\n\
+                     #EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=854x480\n\
+                     480p/video.m3u8\n"
+                }),
+            )
+            .route("/id/720p/video.m3u8", get(|| async { "#EXTM3U\n#EXT-X-ENDLIST\n" }))
+            .route(
+                "/id/480p/video.m3u8",
+                get(|| async { "#EXTM3U\n#EXTINF:4.0,\nvideo0.jpeg\n" }),
+            );
+
+        let up_base = spawn_server(upstream).await;
+        let client = reqwest::Client::new();
+        let state = AppState::new(client.clone(), 1080, 0, "127.0.0.1".into());
+        let token = "44444444444444444444444444444444";
+        state
+            .sessions
+            .write()
+            .await
+            .insert(make_session(token, format!("{up_base}/id/playlist.m3u8"), 720));
+
+        let proxy_base = spawn_server(router(state)).await;
+        let pl = client
+            .get(format!("{proxy_base}/s/{token}/HDKA-326.m3u8"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pl.status(), StatusCode::OK);
+        let body = pl.text().await.unwrap();
+        assert!(body.contains("video0.ts"), "{body}");
     }
 
     #[tokio::test]

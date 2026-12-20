@@ -140,9 +140,11 @@ Requests send the key as the `x-javinfo-key` header.
 
 ## Providers
 
-Default `/movie` and `/query` waterfall order (10 providers):
+Default `/movie` waterfall order (10 providers):
 
 `fanza` → `dmm` → `javdatabase` → `sextb` → `javlibrary` → `javbus` → `javdb` → `missav` → `dti` → `javarch`
+
+The `/query` waterfall puts `missav` before `javdb` (unlike `/movie`, which puts `javdb` before `missav`).
 
 | Provider | Notes |
 |----------|-------|
@@ -227,7 +229,7 @@ javinfo query --actress "Yua" --censored uncensored --runtime-min 90 --json
 javinfo query --release-after 2024-01-01 --release-before 2024-12-31 --providers fanza,missav
 ```
 
-Supports `--genre`, `--actress`, `--maker`, `--series`, `--director`, `--label`, `--actor`, `--censored` (`censored|uncensored`), `--runtime-min`, `--runtime-max`, `--release-after`, `--release-before`, `--sort` (`relevance|release|update|rating|views`), `--page`, `--num`, `--providers`, and `--json`.
+Supports `--genre`, `--actress`, `--maker`, `--series`, `--director`, `--label`, `--actor`, `--censored` (`censored|uncensored`), `--runtime-min`, `--runtime-max`, `--release-after`, `--release-before`, `--availability` (`playable|magnets|subtitle|single`), `--sort` (`relevance|release|update|rating|views`), `--page`, `--num`, `--providers`, and `--json`.
 
 ### `random`
 

@@ -6,15 +6,14 @@ use color_eyre::eyre::{Result, WrapErr};
 use tracing::warn;
 
 use crate::api::MovieResult;
+use crate::download::http::{cover_candidates, is_valid_cover_response};
 
 use super::http::NfoHttp;
 use super::layout::Layout;
 use super::write::trailer_url;
 
-const MIN_IMAGE_BYTES: usize = 512;
-
 pub struct ArtPlan {
-    pub poster: Option<String>,
+    pub poster_candidates: Vec<String>,
     pub fanart: Option<String>,
     pub thumb: Option<String>,
     pub extrafanart: Vec<String>,
@@ -23,7 +22,10 @@ pub struct ArtPlan {
 
 pub fn plan_art(result: &MovieResult, max_gallery: usize) -> ArtPlan {
     let extra = result.extra.clone().unwrap_or_default();
-    let poster = nonempty(result.jacket_full_url.as_deref()).map(str::to_string);
+    let poster_candidates = cover_candidates(
+        result.jacket_full_url.as_deref(),
+        result.jacket_thumb_url.as_deref(),
+    );
     let mut gallery: Vec<String> = extra
         .gallery_full
         .iter()
@@ -40,7 +42,7 @@ pub fn plan_art(result: &MovieResult, max_gallery: usize) -> ArtPlan {
         .or_else(|| extra.gallery_thumb.first().cloned());
 
     ArtPlan {
-        poster,
+        poster_candidates,
         fanart,
         thumb,
         extrafanart,
@@ -58,8 +60,8 @@ pub async fn fetch_all(
 ) -> Vec<String> {
     let mut wrote = Vec::new();
     if !no_images {
-        if let Some(url) = &art.poster
-            && save_poster(http, url, &layout.poster, force).await
+        if !art.poster_candidates.is_empty()
+            && save_poster_candidates(http, &art.poster_candidates, &layout.poster, force).await
         {
             wrote.push("poster".into());
         }
@@ -99,13 +101,14 @@ pub async fn fetch_all(
     wrote
 }
 
-async fn save_poster(http: &NfoHttp, url: &str, dest: &Path, force: bool) -> bool {
-    if save_image(http, url, dest, force).await {
-        return true;
+async fn save_poster_candidates(http: &NfoHttp, urls: &[String], dest: &Path, force: bool) -> bool {
+    if dest.exists() && !force {
+        return false;
     }
-    if url.contains("cover-n.") && (!dest.exists() || force) {
-        let fallback = url.replace("cover-n.", "cover-t.");
-        return save_image(http, &fallback, dest, force).await;
+    for url in urls {
+        if save_image(http, url, dest, force).await {
+            return true;
+        }
     }
     false
 }
@@ -115,16 +118,7 @@ async fn save_image(http: &NfoHttp, url: &str, dest: &Path, force: bool) -> bool
 }
 
 fn is_valid_image_bytes(bytes: &[u8]) -> bool {
-    if bytes.len() < MIN_IMAGE_BYTES {
-        return false;
-    }
-    let head_len = bytes.len().min(64);
-    let head = String::from_utf8_lossy(&bytes[..head_len]);
-    let trimmed = head.trim_start().to_ascii_lowercase();
-    !(trimmed.starts_with("<!doctype")
-        || trimmed.starts_with("<html")
-        || trimmed.starts_with("<head")
-        || trimmed.starts_with("<body"))
+    is_valid_cover_response(None, bytes)
 }
 
 async fn save(http: &NfoHttp, url: &str, dest: &Path, force: bool, validate_image: bool) -> bool {
@@ -189,10 +183,19 @@ mod tests {
                 gallery_full: vec!["https://x/g1.jpg".into(), "https://x/g2.jpg".into()],
                 ..Default::default()
             }),
-            jacket_full_url: Some("https://x/cover.jpg".into()),
+            jacket_full_url: Some("https://x/cover-n.jpg".into()),
+            jacket_thumb_url: Some("https://x/thumb.jpg".into()),
             ..Default::default()
         };
         let p = plan_art(&r, 8);
+        assert_eq!(
+            p.poster_candidates,
+            vec![
+                "https://x/cover-n.jpg",
+                "https://x/cover-t.jpg",
+                "https://x/thumb.jpg",
+            ]
+        );
         assert_eq!(p.trailer.as_deref(), Some("https://x/trailer.mp4"));
         assert_eq!(p.fanart.as_deref(), Some("https://x/g1.jpg"));
         assert_eq!(p.extrafanart.len(), 1);
@@ -208,11 +211,20 @@ mod tests {
         let mut tag_html = b"<html>nope</html>".to_vec();
         tag_html.resize(1024, b' ');
         assert!(!is_valid_image_bytes(&tag_html));
+        let mut xml = b"<?xml version=\"1.0\"?><Error/>".to_vec();
+        xml.resize(1024, b' ');
+        assert!(!is_valid_image_bytes(&xml));
+        let mut json_obj = b"{\"error\":\"nope\"}".to_vec();
+        json_obj.resize(1024, b' ');
+        assert!(!is_valid_image_bytes(&json_obj));
+        let mut json_arr = b"[\"nope\"]".to_vec();
+        json_arr.resize(1024, b' ');
+        assert!(!is_valid_image_bytes(&json_arr));
         assert!(is_valid_image_bytes(&[0xffu8; 512]));
     }
 
     #[tokio::test]
-    async fn poster_falls_back_from_cover_n_to_cover_t() {
+    async fn poster_falls_back_from_cover_n_to_cover_t_and_thumb() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         use axum::http::StatusCode;
@@ -224,6 +236,7 @@ mod tests {
 
         let valid_img = vec![0xfeu8; 600];
         let valid_clone = valid_img.clone();
+        let valid_thumb = valid_img.clone();
         let app = Router::new()
             .route(
                 "/ok/cover-n.jpg",
@@ -250,6 +263,25 @@ mod tests {
                     let body = valid_img.clone();
                     async move { (StatusCode::OK, body) }
                 }),
+            )
+            .route(
+                "/thumb/cover-n.jpg",
+                get(|| async { (StatusCode::NOT_FOUND, "missing") }),
+            )
+            .route(
+                "/thumb/cover-t.jpg",
+                get(|| async {
+                    let mut body = b"{\"error\":\"gone\"}".to_vec();
+                    body.resize(1024, b' ');
+                    (StatusCode::OK, body)
+                }),
+            )
+            .route(
+                "/thumb/jacket.jpg",
+                get(move || {
+                    let body = valid_thumb.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
             );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -266,11 +298,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("javinfo-art-{nanos}"));
         let p1 = dir.join("poster1.jpg");
         let p2 = dir.join("poster2.jpg");
+        let p3 = dir.join("poster3.jpg");
 
-        assert!(save_poster(&http, &format!("{base}/ok/cover-n.jpg"), &p1, true).await);
+        let c1 = cover_candidates(Some(&format!("{base}/ok/cover-n.jpg")), None);
+        assert!(save_poster_candidates(&http, &c1, &p1, true).await);
         assert_eq!(tokio::fs::read(&p1).await.unwrap().len(), 600);
-        assert!(save_poster(&http, &format!("{base}/html/cover-n.jpg"), &p2, true).await);
+        let c2 = cover_candidates(Some(&format!("{base}/html/cover-n.jpg")), None);
+        assert!(save_poster_candidates(&http, &c2, &p2, true).await);
         assert_eq!(tokio::fs::read(&p2).await.unwrap().len(), 600);
+        let c3 = cover_candidates(
+            Some(&format!("{base}/thumb/cover-n.jpg")),
+            Some(&format!("{base}/thumb/jacket.jpg")),
+        );
+        assert!(save_poster_candidates(&http, &c3, &p3, true).await);
+        assert_eq!(tokio::fs::read(&p3).await.unwrap().len(), 600);
 
         tokio::fs::remove_dir_all(&dir).await.ok();
     }

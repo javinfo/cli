@@ -426,7 +426,7 @@ mod tests {
     fn parses_all_new_top_level_commands_and_aliases() {
         let cases: &[&[&str]] = &[
             &["javinfo", "query", "SSIS"],
-            &["javinfo", "search", "SSIS", "--sort", "rating"],
+            &["javinfo", "search", "SSIS", "--sort", "rating", "--availability", "playable"],
             &["javinfo", "random", "--num", "5"],
             &["javinfo", "idols", "yua"],
             &["javinfo", "idol", "jd-123"],

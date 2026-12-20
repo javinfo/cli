@@ -24,6 +24,25 @@ impl CensoredArg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AvailabilityArg {
+    Playable,
+    Magnets,
+    Subtitle,
+    Single,
+}
+
+impl AvailabilityArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Playable => "playable",
+            Self::Magnets => "magnets",
+            Self::Subtitle => "subtitle",
+            Self::Single => "single",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum QuerySortArg {
     Relevance,
     Release,
@@ -101,6 +120,10 @@ pub struct QueryArgs {
     #[arg(long)]
     pub release_before: Option<String>,
 
+    /// Filter by availability (`playable`, `magnets`, `subtitle`, `single`).
+    #[arg(long, value_enum)]
+    pub availability: Option<AvailabilityArg>,
+
     /// Sort order (`relevance`, `release`, `update`, `rating`, `views`).
     #[arg(long, value_enum)]
     pub sort: Option<QuerySortArg>,
@@ -160,7 +183,7 @@ fn build_request(args: &QueryArgs) -> Result<QueryRequest> {
         runtime_max: args.runtime_max,
         release_after: trim_opt(args.release_after.as_deref()),
         release_before: trim_opt(args.release_before.as_deref()),
-        availability: None,
+        availability: args.availability.map(|a| a.as_str().to_string()),
     };
 
     let has_filter = filter.genre.is_some()
@@ -174,7 +197,8 @@ fn build_request(args: &QueryArgs) -> Result<QueryRequest> {
         || filter.runtime_min.is_some()
         || filter.runtime_max.is_some()
         || filter.release_after.is_some()
-        || filter.release_before.is_some();
+        || filter.release_before.is_some()
+        || filter.availability.is_some();
 
     if q.is_empty() && !has_filter {
         bail!(
@@ -325,6 +349,13 @@ mod tests {
         assert_eq!(filter.maker.as_deref(), Some("S1"));
         assert_eq!(filter.censored.as_deref(), Some("uncensored"));
         assert_eq!(filter.runtime_min, Some(90.0));
+
+        let with_avail =
+            QueryArgs::try_parse_from(["query", "--availability", "playable"]).unwrap();
+        let req = build_request(&with_avail).unwrap();
+        assert_eq!(req.q, "");
+        assert_eq!(req.filter.unwrap().availability.as_deref(), Some("playable"));
+        assert!(QueryArgs::try_parse_from(["query", "--availability", "bogus"]).is_err());
     }
 
     #[test]

@@ -45,7 +45,16 @@ impl Flavor {
     /// else is fetched with none, which is the request that returns the body
     /// rather than a `429`.
     pub fn referer_for(url: &str) -> Option<&'static str> {
-        if url.contains("surrit.com") {
+        let is_surrit = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| {
+                u.host_str().map(|h| {
+                    h.eq_ignore_ascii_case("surrit.com")
+                        || h.eq_ignore_ascii_case("c.surrit.com")
+                })
+            })
+            .unwrap_or(false);
+        if is_surrit {
             Some(crate::util::http::REFERER)
         } else {
             None
@@ -250,6 +259,18 @@ mod tests {
             Flavor::referer_for("https://lh3.googleusercontent.com/d/abc=d"),
             None
         );
+        // Exact host match only — spoofed hosts, paths, and queries must not receive Referer.
+        assert_eq!(
+            Flavor::referer_for("https://SURRIT.COM/abc/video.m3u8"),
+            Some("https://missav.ws/")
+        );
+        assert_eq!(
+            Flavor::referer_for("https://C.SURRIT.COM/abc/video.m3u8"),
+            Some("https://missav.ws/")
+        );
+        assert_eq!(Flavor::referer_for("https://notsurrit.com/x"), None);
+        assert_eq!(Flavor::referer_for("https://evil.example/surrit.com/x"), None);
+        assert_eq!(Flavor::referer_for("https://evil.example/?q=surrit.com"), None);
     }
 
     #[test]

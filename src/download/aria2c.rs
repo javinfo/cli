@@ -148,6 +148,7 @@ pub async fn download_segments(
         .await
         .wrap_err_with(|| format!("could not write aria2c input file {}", input_path.display()))?;
 
+    let log_path = clear_aria2c_log(part_dir).await;
     let args = build_aria2c_args(part_dir, &input_path, opts);
     debug!(exe = %opts.exe.display(), ?args, "spawning aria2c");
 
@@ -190,7 +191,6 @@ pub async fn download_segments(
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "signal".into());
-        let log_path = part_dir.join("aria2c.log");
         let details = tokio::fs::read_to_string(&log_path)
             .await
             .ok()
@@ -249,6 +249,12 @@ async fn serve_segment(
             (StatusCode::BAD_GATEWAY, e.to_string()).into_response()
         }
     }
+}
+
+async fn clear_aria2c_log(part_dir: &Path) -> PathBuf {
+    let log_path = part_dir.join("aria2c.log");
+    let _ = tokio::fs::remove_file(&log_path).await;
+    log_path
 }
 
 const MAX_LOG_ERROR_LINES: usize = 5;
@@ -375,5 +381,32 @@ mod tests {
             "2026-01-01 00:00:02 [NOTICE] errorCode=22 HTTP/1.1 502 Bad Gateway"
         );
         assert!(!errs.iter().any(|l| l.contains("err 5")));
+    }
+
+    #[tokio::test]
+    async fn clears_stale_aria2c_log_before_run() {
+        let dir = std::env::temp_dir().join(format!(
+            "javinfo-aria2c-log-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let log_path = dir.join("aria2c.log");
+        tokio::fs::write(&log_path, "[ERROR] stale error from prior run\n")
+            .await
+            .unwrap();
+
+        let cleared = clear_aria2c_log(&dir).await;
+        assert_eq!(cleared, log_path);
+        assert!(!cleared.exists());
+
+        // Calling again when absent succeeds cleanly.
+        let cleared_again = clear_aria2c_log(&dir).await;
+        assert_eq!(cleared_again, log_path);
+        assert!(!cleared_again.exists());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

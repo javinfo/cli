@@ -11,6 +11,7 @@ use crate::api::{
     ForYouResponse, GenresResponse, JavinfoClient, MovieCard, SeriesResponse, SimilarResponse,
     StudiosResponse, SuggestResponse, TagsResponse,
 };
+use crate::commands::query::CensoredArg;
 
 #[derive(Debug, Parser)]
 pub struct DiscoverArgs {
@@ -117,8 +118,8 @@ pub enum DiscoverCommand {
         performer: Option<String>,
         #[arg(long)]
         studio: Option<String>,
-        #[arg(long)]
-        censored: Option<String>,
+        #[arg(long, value_enum)]
+        censored: Option<CensoredArg>,
         #[arg(long)]
         num: Option<u32>,
     },
@@ -222,7 +223,7 @@ pub async fn run(args: DiscoverArgs) -> Result<()> {
                     genre.as_deref(),
                     performer.as_deref(),
                     studio.as_deref(),
-                    censored.as_deref(),
+                    censored.map(CensoredArg::as_str),
                     num,
                 )
                 .await?;
@@ -542,6 +543,9 @@ mod tests {
 
         assert!(require_non_empty("   ", "example").is_err());
         assert_eq!(require_non_empty("  SSIS ", "example").unwrap(), "SSIS");
+        assert!(
+            DiscoverArgs::try_parse_from(["discover", "random", "--censored", "invalid"]).is_err()
+        );
     }
 
     #[test]

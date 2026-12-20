@@ -239,10 +239,15 @@ fn collect_batch_codes(positional: &[String], file_content: Option<&str>) -> Res
 /// Decode a `data:` URI (base64 or URL-encoded/plain text payload).
 pub(crate) fn decode_data_uri(uri: &str) -> Result<Vec<u8>> {
     let trimmed = uri.trim();
-    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("data:") {
+    if !trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
         bail!("invalid data URI: expected `data:` prefix");
     }
-    let rest = &trimmed[5..];
+    let rest = trimmed
+        .get(5..)
+        .ok_or_else(|| color_eyre::eyre::eyre!("invalid data URI: expected `data:` prefix"))?;
     let Some((meta, payload)) = rest.split_once(',') else {
         bail!("invalid data URI: missing `,` separator");
     };
@@ -634,6 +639,9 @@ mod tests {
         assert!(decode_data_uri("data:image/png;base64,a=bc").is_err());
         assert!(decode_data_uri("data:image/png;base64,a===").is_err());
         assert!(decode_data_uri("data:image/png;base64,ab=").is_err());
+        // Multibyte UTF-8 strings must return Err cleanly without slicing panics.
+        assert!(decode_data_uri("日本語").is_err());
+        assert!(decode_data_uri("データ:image/png;base64,aGVsbG8=").is_err());
     }
 
     #[test]

@@ -63,13 +63,13 @@ pub struct AnalyticsIdolArgs {
 pub enum AnalyticsIdolCommand {
     /// Aggregate career stats for a performer (`GET /analytics/idols/stats`).
     Stats {
-        /// Performer name or ID.
+        /// Performer ID (from `javinfo idols`).
         q: String,
     },
 
     /// OHLC release/rating candles for a performer (`GET /analytics/idols/ohlc`).
     Ohlc {
-        /// Performer name or ID.
+        /// Performer ID (from `javinfo idols`).
         q: String,
 
         /// Candle time bucket.
@@ -83,7 +83,7 @@ pub enum AnalyticsIdolCommand {
 
     /// Frequent co-stars for a performer (`GET /analytics/idols/costars`).
     Costars {
-        /// Performer name or ID.
+        /// Performer ID (from `javinfo idols`).
         q: String,
 
         /// Maximum number of co-stars to return.
@@ -93,7 +93,7 @@ pub enum AnalyticsIdolCommand {
 
     /// Monthly release timeline for a performer (`GET /analytics/idols/timeline`).
     Timeline {
-        /// Performer name or ID.
+        /// Performer ID (from `javinfo idols`).
         q: String,
     },
 }

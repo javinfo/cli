@@ -241,16 +241,23 @@ fn non_empty_owned(opt: Option<String>) -> Option<String> {
     opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+const MAX_FRAME_CODE_CHARS: usize = 64;
+const MAX_FRAME_TIMESTAMP_S: f64 = 86_400.0;
+
 /// Build a safe frame filename `<safe_code>_<idx>_<ts>s.webp` guaranteed not to escape its directory.
 fn frame_filename(code: &str, idx: usize, timestamp_s: f64) -> String {
-    let safe_code = sanitize_code(code).replace("..", "_");
+    let safe_code: String = sanitize_code(code)
+        .replace("..", "_")
+        .chars()
+        .take(MAX_FRAME_CODE_CHARS)
+        .collect();
     let safe_code = if safe_code.is_empty() {
         "video".to_string()
     } else {
         safe_code
     };
     let ts_clean = if timestamp_s.is_finite() && timestamp_s >= 0.0 {
-        timestamp_s
+        timestamp_s.min(MAX_FRAME_TIMESTAMP_S)
     } else {
         0.0
     };
@@ -285,7 +292,7 @@ async fn download_matched_frames(
         };
 
         let dest = dir.join(frame_filename(code, idx, frame.timestamp_s));
-        match public.vision_frame(url).await {
+        match public.vision_frame_same_origin(url).await {
             Ok((bytes, _)) => match write_atomic(&dest, &bytes).await {
                 Ok(()) => saved.push(Some(dest)),
                 Err(e) => {
@@ -471,6 +478,14 @@ mod tests {
         }
         assert_eq!(frame_filename("ssis-001", 0, 12.0), "SSIS-001_0_12s.webp");
         assert_eq!(frame_filename("ssis-001", 1, 12.5), "SSIS-001_1_12.5s.webp");
+
+        let huge_code = "A".repeat(400);
+        let name_huge = frame_filename(&huge_code, 9, 1e300);
+        assert!(name_huge.len() <= 255, "name too long: {}", name_huge.len());
+        assert_eq!(name_huge, format!("{}_9_86400s.webp", "A".repeat(64)));
+        assert_eq!(frame_filename("SSIS-001", 0, f64::INFINITY), "SSIS-001_0_0s.webp");
+        assert_eq!(frame_filename("SSIS-001", 0, f64::NEG_INFINITY), "SSIS-001_0_0s.webp");
+        assert_eq!(frame_filename("SSIS-001", 0, f64::NAN), "SSIS-001_0_0s.webp");
     }
 
     #[test]

@@ -525,7 +525,23 @@ impl JavinfoClient {
         &self,
         thumb_url_or_path: &str,
     ) -> Result<(bytes::Bytes, Option<f64>), ApiError> {
-        let url = self.resolve_frame_url(thumb_url_or_path)?;
+        self.vision_frame_inner(thumb_url_or_path, false).await
+    }
+
+    /// `GET /vision/frame/{sig}/{exp}/{code}/{file}` enforcing same-origin with `base_url`.
+    pub async fn vision_frame_same_origin(
+        &self,
+        thumb_url_or_path: &str,
+    ) -> Result<(bytes::Bytes, Option<f64>), ApiError> {
+        self.vision_frame_inner(thumb_url_or_path, true).await
+    }
+
+    async fn vision_frame_inner(
+        &self,
+        thumb_url_or_path: &str,
+        require_same_origin: bool,
+    ) -> Result<(bytes::Bytes, Option<f64>), ApiError> {
+        let url = self.resolve_frame_url(thumb_url_or_path, require_same_origin)?;
         let res = self.http.get(&url).send().await?;
         let status = res.status();
         let retry_after = parse_retry_after(res.headers());
@@ -609,29 +625,60 @@ impl JavinfoClient {
         Ok((body, parse_vision_meta(&headers)))
     }
 
-    fn resolve_frame_url(&self, thumb_url_or_path: &str) -> Result<String, ApiError> {
+    fn resolve_frame_url(
+        &self,
+        thumb_url_or_path: &str,
+        require_same_origin: bool,
+    ) -> Result<String, ApiError> {
+        let bad = |msg: &str| {
+            ApiError::from_status(
+                400,
+                Some(ApiErrorBody {
+                    code: None,
+                    message: Some(msg.into()),
+                    error: None,
+                }),
+                None,
+            )
+        };
+
         let trimmed = thumb_url_or_path.trim();
-        if trimmed.starts_with("/vision/frame/") && !trimmed.contains('\\') {
-            return Ok(format!("{}{}", self.base_url, trimmed));
+        if trimmed.is_empty() || trimmed.contains('\\') {
+            return Err(bad("expected a /vision/frame/... path or URL"));
         }
-        if !trimmed.contains('\\')
-            && let Some(rest) = trimmed
-                .strip_prefix("http://")
-                .or_else(|| trimmed.strip_prefix("https://"))
-            && let Some(slash) = rest.find('/')
-            && rest[slash..].starts_with("/vision/frame/")
+
+        let base =
+            reqwest::Url::parse(&self.base_url).map_err(|_| bad("invalid API base URL"))?;
+
+        let parsed = if trimmed.starts_with('/') {
+            if trimmed.starts_with("//") || !trimmed.starts_with("/vision/frame/") {
+                return Err(bad("expected a /vision/frame/... path or URL"));
+            }
+            base.join(trimmed)
+                .map_err(|_| bad("expected a /vision/frame/... path or URL"))?
+        } else {
+            reqwest::Url::parse(trimmed)
+                .map_err(|_| bad("expected a /vision/frame/... path or URL"))?
+        };
+
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(bad("expected an http(s) /vision/frame/... URL"));
+        }
+        let path = parsed.path();
+        if !path.starts_with("/vision/frame/")
+            || path.split('/').any(|s| {
+                s == ".."
+                    || s.eq_ignore_ascii_case("%2e%2e")
+                    || s.eq_ignore_ascii_case(".%2e")
+                    || s.eq_ignore_ascii_case("%2e.")
+            })
         {
-            return Ok(trimmed.to_string());
+            return Err(bad("expected a /vision/frame/... path or URL"));
         }
-        Err(ApiError::from_status(
-            400,
-            Some(ApiErrorBody {
-                code: None,
-                message: Some("expected a /vision/frame/... path or URL".into()),
-                error: None,
-            }),
-            None,
-        ))
+        if require_same_origin && parsed.origin() != base.origin() {
+            return Err(bad("frame URL origin does not match API base URL"));
+        }
+        Ok(parsed.to_string())
     }
 
     // ── Public (unauthenticated) ─────────────────────────────────────
@@ -1504,5 +1551,52 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("service unavailable"), "{msg}");
         assert!(msg.contains("not configured"), "{msg}");
+    }
+
+    #[test]
+    fn resolve_frame_url_rejects_traversal_and_cross_origin() {
+        let client = JavinfoClient::public_only("https://api.javinfo.dev").unwrap();
+
+        assert_eq!(
+            client
+                .resolve_frame_url("/vision/frame/sig/1/CODE/1.webp", true)
+                .unwrap(),
+            "https://api.javinfo.dev/vision/frame/sig/1/CODE/1.webp"
+        );
+        assert_eq!(
+            client
+                .resolve_frame_url("https://api.javinfo.dev/vision/frame/sig/1/CODE/1.webp", true)
+                .unwrap(),
+            "https://api.javinfo.dev/vision/frame/sig/1/CODE/1.webp"
+        );
+
+        for bad in [
+            "/vision/frame/../../profile",
+            "/vision/frame/%2e%2e/%2e%2e/profile",
+            "http://169.254.169.254/vision/frame/../../latest/meta-data/",
+            "//evil.example/vision/frame/sig/1/CODE/1.webp",
+            "file:///vision/frame/sig/1/CODE/1.webp",
+            "https://api.javinfo.dev/vision/frame/..\\..\\profile",
+        ] {
+            assert!(
+                client.resolve_frame_url(bad, false).is_err(),
+                "should reject {bad} (non-same-origin)"
+            );
+            assert!(
+                client.resolve_frame_url(bad, true).is_err(),
+                "should reject {bad} (same-origin)"
+            );
+        }
+
+        let cross_origin = "http://evil.example/vision/frame/sig/1/CODE/1.webp";
+        assert!(client.resolve_frame_url(cross_origin, true).is_err());
+        assert!(
+            client
+                .resolve_frame_url(
+                    "https://api.javinfo.dev@evil.example/vision/frame/sig/1/CODE/1.webp",
+                    true
+                )
+                .is_err()
+        );
     }
 }
