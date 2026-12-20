@@ -11,6 +11,8 @@ use super::http::NfoHttp;
 use super::layout::Layout;
 use super::write::trailer_url;
 
+const MIN_IMAGE_BYTES: usize = 512;
+
 pub struct ArtPlan {
     pub poster: Option<String>,
     pub fanart: Option<String>,
@@ -57,17 +59,17 @@ pub async fn fetch_all(
     let mut wrote = Vec::new();
     if !no_images {
         if let Some(url) = &art.poster
-            && save(http, url, &layout.poster, force).await
+            && save_poster(http, url, &layout.poster, force).await
         {
             wrote.push("poster".into());
         }
         if let Some(url) = &art.fanart
-            && save(http, url, &layout.fanart, force).await
+            && save_image(http, url, &layout.fanart, force).await
         {
             wrote.push("fanart".into());
         }
         if let Some(url) = &art.thumb
-            && save(http, url, &layout.thumb, force).await
+            && save_image(http, url, &layout.thumb, force).await
         {
             wrote.push("thumb".into());
         }
@@ -79,7 +81,7 @@ pub async fn fetch_all(
             let mut n = 0usize;
             for (i, url) in art.extrafanart.iter().enumerate() {
                 let dest = layout.extrafanart(i + 1);
-                if save(http, url, &dest, force).await {
+                if save_image(http, url, &dest, force).await {
                     n += 1;
                 }
             }
@@ -90,25 +92,59 @@ pub async fn fetch_all(
     }
     if !no_trailer
         && let Some(url) = &art.trailer
-        && save(http, url, &layout.trailer, force).await
+        && save(http, url, &layout.trailer, force, false).await
     {
         wrote.push("trailer".into());
     }
     wrote
 }
 
-async fn save(http: &NfoHttp, url: &str, dest: &Path, force: bool) -> bool {
+async fn save_poster(http: &NfoHttp, url: &str, dest: &Path, force: bool) -> bool {
+    if save_image(http, url, dest, force).await {
+        return true;
+    }
+    if url.contains("cover-n.") && (!dest.exists() || force) {
+        let fallback = url.replace("cover-n.", "cover-t.");
+        return save_image(http, &fallback, dest, force).await;
+    }
+    false
+}
+
+async fn save_image(http: &NfoHttp, url: &str, dest: &Path, force: bool) -> bool {
+    save(http, url, dest, force, true).await
+}
+
+fn is_valid_image_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < MIN_IMAGE_BYTES {
+        return false;
+    }
+    let head_len = bytes.len().min(64);
+    let head = String::from_utf8_lossy(&bytes[..head_len]);
+    let trimmed = head.trim_start().to_ascii_lowercase();
+    !(trimmed.starts_with("<!doctype")
+        || trimmed.starts_with("<html")
+        || trimmed.starts_with("<head")
+        || trimmed.starts_with("<body"))
+}
+
+async fn save(http: &NfoHttp, url: &str, dest: &Path, force: bool, validate_image: bool) -> bool {
     if dest.exists() && !force {
         return false;
     }
     match http.get_bytes(url).await {
-        Ok(bytes) => match write_atomic(dest, &bytes).await {
-            Ok(()) => true,
-            Err(e) => {
-                warn!("could not write {}: {e}", dest.display());
-                false
+        Ok(bytes) => {
+            if validate_image && !is_valid_image_bytes(&bytes) {
+                warn!("rejected invalid image response for {url}");
+                return false;
             }
-        },
+            match write_atomic(dest, &bytes).await {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("could not write {}: {e}", dest.display());
+                    false
+                }
+            }
+        }
         Err(e) => {
             warn!("could not download {}: {e}", dest.display());
             false
@@ -161,5 +197,81 @@ mod tests {
         assert_eq!(p.fanart.as_deref(), Some("https://x/g1.jpg"));
         assert_eq!(p.extrafanart.len(), 1);
         assert!(plan_art(&MovieResult::default(), 8).trailer.is_none());
+    }
+
+    #[test]
+    fn validates_image_bytes() {
+        assert!(!is_valid_image_bytes(&[0xffu8; 100]));
+        let mut html = b"  <!DOCTYPE html><html><body>err</body></html>".to_vec();
+        html.resize(1024, b' ');
+        assert!(!is_valid_image_bytes(&html));
+        let mut tag_html = b"<html>nope</html>".to_vec();
+        tag_html.resize(1024, b' ');
+        assert!(!is_valid_image_bytes(&tag_html));
+        assert!(is_valid_image_bytes(&[0xffu8; 512]));
+    }
+
+    #[tokio::test]
+    async fn poster_falls_back_from_cover_n_to_cover_t() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        use crate::api::JavinfoClient;
+
+        let valid_img = vec![0xfeu8; 600];
+        let valid_clone = valid_img.clone();
+        let app = Router::new()
+            .route(
+                "/ok/cover-n.jpg",
+                get(|| async { (StatusCode::NOT_FOUND, "missing") }),
+            )
+            .route(
+                "/ok/cover-t.jpg",
+                get(move || {
+                    let body = valid_clone.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/html/cover-n.jpg",
+                get(|| async {
+                    let mut body = b"<html>challenge</html>".to_vec();
+                    body.resize(1024, b' ');
+                    (StatusCode::OK, body)
+                }),
+            )
+            .route(
+                "/html/cover-t.jpg",
+                get(move || {
+                    let body = valid_img.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let http = NfoHttp::new(JavinfoClient::new(&base, "test").unwrap()).unwrap();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("javinfo-art-{nanos}"));
+        let p1 = dir.join("poster1.jpg");
+        let p2 = dir.join("poster2.jpg");
+
+        assert!(save_poster(&http, &format!("{base}/ok/cover-n.jpg"), &p1, true).await);
+        assert_eq!(tokio::fs::read(&p1).await.unwrap().len(), 600);
+        assert!(save_poster(&http, &format!("{base}/html/cover-n.jpg"), &p2, true).await);
+        assert_eq!(tokio::fs::read(&p2).await.unwrap().len(), 600);
+
+        tokio::fs::remove_dir_all(&dir).await.ok();
     }
 }

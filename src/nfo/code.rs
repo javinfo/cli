@@ -10,8 +10,27 @@ static RE_FC2: LazyLock<Regex> =
 static RE_PREFIXED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(\d{3}[A-Z]{2,6})[-_ ]?(\d{2,5})\b").expect("prefixed")
 });
+static RE_HEYDOUGA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bHEYDOUGA[-_ ]?(\d{4})[-_ ]?(\d{3,5})\b").expect("heydouga")
+});
+static RE_DTI_STUDIO_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(C0930|H4610|H0930)[-_ ]?([A-Z]{0,6}\d{2,8}[A-Z]?)\b")
+        .expect("dti studio code")
+});
+static RE_HEYZO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bHEYZO[-_ ]?(\d{4})\b").expect("heyzo"));
+static RE_KIN8: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bKIN8(?:TENGOKU)?[-_ ]?(\d{4})\b").expect("kin8"));
+static RE_DTI_DATE_PREFIXED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:1PONDO|10MUSUME|PACOPACOMAMA|MURAMURA|CARIBBEANCOM|CARIB)[-_ ]?(\d{6})[-_](\d{2,3})\b",
+    )
+    .expect("dti date prefixed")
+});
 static RE_STD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b([A-Z]{2,7})[-_ ]?(\d{2,5})\b").expect("std"));
+static RE_DTI_DATE_BARE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(\d{6})[_-](\d{2,3})\b").expect("dti date bare"));
 static RE_PART: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:[-_ ](?:cd|pt|part)[-_ ]?(\d+)|[-_]([A-D]))\s*$").expect("part")
 });
@@ -60,6 +79,44 @@ pub fn parse_stem(raw: &str) -> Option<ParsedCode> {
             part,
         });
     }
+    if let Some(c) = RE_HEYDOUGA.captures(&body) {
+        let pid = c.get(1)?.as_str();
+        let num = c.get(2)?.as_str();
+        return Some(ParsedCode {
+            code: format!("HEYDOUGA-{pid}-{num}"),
+            part,
+        });
+    }
+    if let Some(c) = RE_DTI_STUDIO_CODE.captures(&body) {
+        let studio = c.get(1)?.as_str().to_ascii_uppercase();
+        let item = c.get(2)?.as_str().to_ascii_uppercase();
+        return Some(ParsedCode {
+            code: format!("{studio}-{item}"),
+            part,
+        });
+    }
+    if let Some(c) = RE_HEYZO.captures(&body) {
+        let num = c.get(1)?.as_str();
+        return Some(ParsedCode {
+            code: format!("HEYZO-{num}"),
+            part,
+        });
+    }
+    if let Some(c) = RE_KIN8.captures(&body) {
+        let num = c.get(1)?.as_str();
+        return Some(ParsedCode {
+            code: format!("KIN8-{num}"),
+            part,
+        });
+    }
+    if let Some(c) = RE_DTI_DATE_PREFIXED.captures(&body) {
+        let date = c.get(1)?.as_str();
+        let ep = c.get(2)?.as_str();
+        return Some(ParsedCode {
+            code: format!("{date}_{ep}"),
+            part,
+        });
+    }
     if let Some(c) = RE_STD.captures(&body) {
         let prefix = c.get(1)?.as_str().to_ascii_uppercase();
         if matches!(prefix.as_str(), "CD" | "PT" | "PART" | "HD" | "FHD" | "UHD") {
@@ -68,6 +125,14 @@ pub fn parse_stem(raw: &str) -> Option<ParsedCode> {
         let num = c.get(2)?.as_str();
         return Some(ParsedCode {
             code: format!("{prefix}-{num}"),
+            part,
+        });
+    }
+    if let Some(c) = RE_DTI_DATE_BARE.captures(&body) {
+        let date = c.get(1)?.as_str();
+        let ep = c.get(2)?.as_str();
+        return Some(ParsedCode {
+            code: format!("{date}_{ep}"),
             part,
         });
     }
@@ -120,5 +185,35 @@ mod tests {
         let p = Path::new("/videos/SSIS-001/movie.mp4");
         let got = parse_from_path(p).unwrap();
         assert_eq!(got.code, "SSIS-001");
+    }
+
+    #[test]
+    fn parses_dti_and_uncensored_stems() {
+        let cases = [
+            ("heydouga-4039-2550.mp4", "HEYDOUGA-4039-2550", None),
+            ("HEYDOUGA_4083_0379_1080p.mkv", "HEYDOUGA-4083-0379", None),
+            ("heydouga 4009 241.mp4", "HEYDOUGA-4009-241", None),
+            ("c0930-ki230101.mp4", "C0930-KI230101", None),
+            ("h4610-ori1234.mkv", "H4610-ORI1234", None),
+            ("h0930-ki220501.mp4", "H0930-KI220501", None),
+            ("h0930_ki220501_1080p.mp4", "H0930-KI220501", None),
+            ("HEYZO-3931.mp4", "HEYZO-3931", None),
+            ("heyzo_0123-cd1.mp4", "HEYZO-0123", Some("cd1")),
+            ("KIN8-3724.mp4", "KIN8-3724", None),
+            ("kin8tengoku-3724.mp4", "KIN8-3724", None),
+            ("1pondo-061711_117.mp4", "061711_117", None),
+            ("10musume_100524-01.mkv", "100524_01", None),
+            ("pacopacomama-010203_001.mp4", "010203_001", None),
+            ("muramura_020304_02.mp4", "020304_02", None),
+            ("carib-030405-001.mp4", "030405_001", None),
+            ("caribbeancom_030405_001.mp4", "030405_001", None),
+            ("070321_001.mp4", "070321_001", None),
+            ("121616-005.mp4", "121616_005", None),
+        ];
+        for (name, code, part) in cases {
+            let got = parse_from_path(Path::new(name)).expect(name);
+            assert_eq!(got.code, code, "{name}");
+            assert_eq!(got.part.as_deref(), part, "{name}");
+        }
     }
 }

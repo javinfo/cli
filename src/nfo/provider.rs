@@ -1,4 +1,9 @@
 //! Default NFO providers and `--write torrent` override.
+//!
+//! All 10 API providers in default waterfall order: `fanza`, `dmm`,
+//! `javdatabase`, `sextb`, `javlibrary`, `javbus`, `javdb`, `missav`, `dti`,
+//! `javarch`. Note that `javbus` and `missav` also return `downloadLinks`
+//! magnets alongside `javdb`.
 
 pub const DEFAULT_PROVIDERS: &str = "fanza,dmm";
 pub const TORRENT_PROVIDERS: &str = "javdb";

@@ -59,7 +59,7 @@ impl ApiError {
     pub fn from_status(status: u16, body: Option<ApiErrorBody>, retry_after: Option<u64>) -> Self {
         let raw = body
             .as_ref()
-            .and_then(|b| b.message.as_deref())
+            .and_then(|b| b.message.as_deref().or(b.error.as_deref()))
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .unwrap_or("");
@@ -152,6 +152,11 @@ fn humanize_status(status: u16, api_message: &str) -> String {
         400 => "bad request",
         403 => "forbidden",
         408 => "request timed out upstream",
+        413 => "payload too large — file exceeds the upload limit",
+        414 => "URI too long — use a POST body where supported",
+        499 => "request aborted",
+        503 => "service unavailable — provider paused or visual search unavailable",
+        504 => "gateway timeout — upstream timed out",
         500..=599 => "API server error",
         _ => "API error",
     };
@@ -198,6 +203,7 @@ mod tests {
             Some(ApiErrorBody {
                 code: None,
                 message: Some("no video found — try removing pinned providers".into()),
+                error: None,
             }),
             None,
         );
@@ -223,5 +229,37 @@ mod tests {
         let s = ApiError::PaymentRequired.to_string();
         assert!(s.contains("top up"), "{s}");
         assert!(s.contains("app.javinfo.dev"), "{s}");
+    }
+
+    #[test]
+    fn hono_error_payload_and_extended_statuses() {
+        let body: ApiErrorBody =
+            serde_json::from_str(r#"{"error":"payload too large","code":"PAYLOAD_TOO_LARGE"}"#)
+                .unwrap();
+        let e = ApiError::from_status(413, Some(body), None);
+        let s = e.to_string();
+        assert!(s.contains("payload too large"), "{s}");
+        assert!(s.contains("upload limit"), "{s}");
+
+        let cases = [
+            (414, "URI too long"),
+            (499, "request aborted"),
+            (503, "service unavailable"),
+            (504, "gateway timeout"),
+        ];
+        for (status, needle) in cases {
+            let err = ApiError::from_status(
+                status,
+                Some(ApiErrorBody {
+                    code: None,
+                    message: None,
+                    error: Some("detail".into()),
+                }),
+                None,
+            );
+            let msg = err.to_string();
+            assert!(msg.contains(needle), "status {status}: {msg}");
+            assert!(msg.contains("detail"), "status {status}: {msg}");
+        }
     }
 }

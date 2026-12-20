@@ -2,6 +2,21 @@
 
 use serde::{Deserialize, Serialize};
 
+/// All 10 movie/query providers in the API's default waterfall order.
+#[allow(dead_code)]
+pub const ALL_PROVIDERS: [&str; 10] = [
+    "fanza",
+    "dmm",
+    "javdatabase",
+    "sextb",
+    "javlibrary",
+    "javbus",
+    "javdb",
+    "missav",
+    "dti",
+    "javarch",
+];
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MovieResponse {
     pub q: String,
@@ -87,6 +102,24 @@ pub struct MovieExtra {
     pub trailer_url: Option<String>,
     #[serde(default)]
     pub torrents: Vec<TorrentLink>,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub fc2_embed_url: Option<String>,
+    #[serde(default)]
+    pub fc2_url: Option<String>,
+    #[serde(default)]
+    pub price_jpy: Option<f64>,
+    #[serde(default)]
+    pub sale_status: Option<String>,
+    #[serde(default)]
+    pub mosaic: Option<String>,
+    #[serde(default)]
+    pub likes: Option<f64>,
+    #[serde(default)]
+    pub dislikes: Option<f64>,
+    #[serde(default)]
+    pub missav_linked: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -112,7 +145,11 @@ pub struct DownloadLink {
     #[serde(default)]
     pub hd: Option<bool>,
     #[serde(default)]
+    pub cnsub: Option<bool>,
+    #[serde(default)]
     pub files_count: Option<f64>,
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -157,6 +194,8 @@ pub struct ApiErrorBody {
     pub code: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[cfg(test)]
@@ -269,5 +308,137 @@ mod tests {
         assert_eq!(resp.balance, 1_099_200);
         assert!(resp.has_paid);
         assert_eq!(resp.rpm, 60);
+    }
+
+    #[test]
+    fn all_providers_lists_all_ten() {
+        assert_eq!(ALL_PROVIDERS.len(), 10);
+        assert_eq!(ALL_PROVIDERS[0], "fanza");
+        assert_eq!(ALL_PROVIDERS[9], "javarch");
+        assert!(ALL_PROVIDERS.contains(&"javlibrary"));
+        assert!(ALL_PROVIDERS.contains(&"javbus"));
+        assert!(ALL_PROVIDERS.contains(&"dti"));
+    }
+
+    #[test]
+    fn parse_javlibrary_fixture() {
+        let raw = r#"{
+          "q": "SSIS-001",
+          "source": "javlibrary",
+          "result": {
+            "dvdId": "SSIS-001",
+            "titleEn": "Sample Title",
+            "site": "javlibrary",
+            "extra": {
+              "pageUrl": "https://www.javlibrary.com/en/?v=javli12345",
+              "rating": 8.4
+            }
+          }
+        }"#;
+        let resp: MovieResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(resp.source.as_deref(), Some("javlibrary"));
+        let extra = resp.result.unwrap().extra.unwrap();
+        assert_eq!(extra.rating, Some(8.4));
+        assert!(extra.page_url.unwrap().contains("javlibrary"));
+    }
+
+    #[test]
+    fn parse_javbus_fixture() {
+        let raw = r#"{
+          "q": "ABP-123",
+          "source": "javbus",
+          "result": {
+            "dvdId": "ABP-123",
+            "titleEn": null,
+            "titleJa": "タイトル",
+            "site": "javbus",
+            "extra": {
+              "pageUrl": "https://www.javbus.com/ABP-123",
+              "downloadLinks": [
+                {
+                  "name": "ABP-123-C.mp4",
+                  "hash": "0123456789abcdef0123456789abcdef01234567",
+                  "magnet": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                  "url": null,
+                  "size": 1642824990,
+                  "hd": true,
+                  "cnsub": true,
+                  "filesCount": null,
+                  "createdAt": "2024-05-01"
+                }
+              ]
+            }
+          }
+        }"#;
+        let resp: MovieResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(resp.source.as_deref(), Some("javbus"));
+        let links = resp.result.unwrap().extra.unwrap().download_links;
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].hd, Some(true));
+        assert_eq!(links[0].cnsub, Some(true));
+        assert_eq!(links[0].created_at.as_deref(), Some("2024-05-01"));
+    }
+
+    #[test]
+    fn parse_dti_fixture() {
+        let raw = r#"{
+          "q": "070321_001",
+          "source": "dti",
+          "result": {
+            "dvdId": "070321_001",
+            "titleJa": "無修正",
+            "site": "dti",
+            "extra": {
+              "pageUrl": "https://www.1pondo.tv/movies/070321_001/",
+              "score": 4.2
+            }
+          }
+        }"#;
+        let resp: MovieResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(resp.source.as_deref(), Some("dti"));
+        let extra = resp.result.unwrap().extra.unwrap();
+        assert_eq!(extra.score, Some(4.2));
+        assert_eq!(extra.rating, None);
+    }
+
+    #[test]
+    fn parse_javarch_fixture() {
+        let raw = r#"{
+          "q": "FC2-PPV-1234567",
+          "source": "javarch",
+          "result": {
+            "dvdId": "FC2-PPV-1234567",
+            "titleJa": "個人撮影",
+            "site": "javarch",
+            "extra": {
+              "pageUrl": "https://javarch.com/works/fc2-ppv-1234567",
+              "fc2Url": "https://adult.contents.fc2.com/article/1234567/",
+              "fc2EmbedUrl": "https://adult.contents.fc2.com/embed/1234567",
+              "priceJpy": 1980,
+              "saleStatus": "on_sale",
+              "mosaic": "unknown",
+              "likes": 120,
+              "dislikes": 3,
+              "missavLinked": true
+            }
+          }
+        }"#;
+        let resp: MovieResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(resp.source.as_deref(), Some("javarch"));
+        let extra = resp.result.unwrap().extra.unwrap();
+        assert_eq!(
+            extra.fc2_url.as_deref(),
+            Some("https://adult.contents.fc2.com/article/1234567/")
+        );
+        assert_eq!(
+            extra.fc2_embed_url.as_deref(),
+            Some("https://adult.contents.fc2.com/embed/1234567")
+        );
+        assert_eq!(extra.price_jpy, Some(1980.0));
+        assert_eq!(extra.sale_status.as_deref(), Some("on_sale"));
+        assert_eq!(extra.mosaic.as_deref(), Some("unknown"));
+        assert_eq!(extra.likes, Some(120.0));
+        assert_eq!(extra.dislikes, Some(3.0));
+        assert_eq!(extra.missav_linked, Some(true));
     }
 }
