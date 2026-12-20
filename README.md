@@ -14,12 +14,6 @@ AI / coding agents: see [AGENTS.md](AGENTS.md) (`CLAUDE.md` links to the same fi
 curl -fsSL https://javinfo.dev/install.sh | bash
 ```
 
-Until that URL is live, use the script from this repo:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/javinfo/cli/main/install.sh | bash
-```
-
 The script detects your OS/arch, downloads the matching GitHub Release asset, verifies `sha256sums.txt`, and installs to `~/.local/bin/javinfo`.
 
 | Env | Default | Meaning |

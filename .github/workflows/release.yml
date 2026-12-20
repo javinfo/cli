@@ -157,12 +157,6 @@ jobs:
             # pin: VERSION=${{ needs.version.outputs.version }} curl -fsSL https://javinfo.dev/install.sh | bash
             ```
 
-            Or from this repo until the domain is wired:
-
-            ```bash
-            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash
-            ```
-
             ### Manual
 
             1. Download the archive for your platform below.
