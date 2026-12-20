@@ -1,3 +1,4 @@
+pub mod analytics;
 pub mod discover;
 pub mod download;
 pub mod idols;
@@ -7,6 +8,8 @@ pub mod nfo;
 pub mod open;
 pub mod query;
 pub mod random;
+pub mod resolve;
 pub mod serve;
 pub mod stats;
 pub mod status;
+pub mod vision;
