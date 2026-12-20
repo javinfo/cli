@@ -6,6 +6,7 @@ use tracing::info;
 use crate::api::JavinfoClient;
 use crate::cli::{OpenArgs, ServeArgs, ServeCommand};
 use crate::config::Config;
+use crate::download::resolve::STREAM_PROVIDERS;
 use crate::players;
 use crate::serve::control::{self, ControlRequest};
 use crate::serve::router;
@@ -13,11 +14,6 @@ use crate::serve::runtime::{self, RuntimePaths};
 use crate::serve::state::AppState;
 use crate::util::http::build_client;
 use crate::util::net::lan_ip;
-
-/// `open` asks only the providers that return HLS, in this order. missav comes
-/// first: it carries nearly everything and its links are CDN playlists, while
-/// sextb is thin cover and half its links need an embed hop (`serve/flavor.rs`).
-const OPEN_PROVIDERS: [&str; 2] = ["missav", "sextb"];
 
 pub async fn run(args: ServeArgs) -> Result<()> {
     runtime::require_unix_control()?;
@@ -63,7 +59,7 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
     let client = JavinfoClient::from_config()?;
     let providers: Vec<&str> = match args.provider.as_deref().map(str::trim) {
         Some(name) if !name.is_empty() => vec![name],
-        _ => OPEN_PROVIDERS.to_vec(),
+        _ => STREAM_PROVIDERS.to_vec(),
     };
     let mut resolved = None;
     for provider in providers.iter().copied() {
@@ -92,7 +88,7 @@ pub async fn run_open(args: OpenArgs) -> Result<()> {
         // nearly everything sextb does — so point at the flag that caused it
         // rather than repeating the API's own `--providers` wording.
         if let Some(pinned) = args.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let rest: Vec<&str> = OPEN_PROVIDERS
+            let rest: Vec<&str> = STREAM_PROVIDERS
                 .iter()
                 .copied()
                 .filter(|p| *p != pinned)

@@ -9,23 +9,19 @@ use reqwest::Client;
 use tracing::debug;
 
 use crate::api::{JavinfoClient, MovieResponse, Streams};
-use crate::serve::flavor::Flavor;
-use crate::serve::hls;
-use crate::util::http::fetch_text;
+use crate::serve::flavor::{canonical_variant_key, is_bare_surrit, is_c_surrit, Flavor};
+pub use crate::serve::flavor::sibling_surrit_url;
+use crate::serve::hls::{self, resolve_url, RankedVariant};
+use crate::util::http::{fetch_range_bytes, fetch_text};
 
 /// Providers queried for HLS streams when `--provider` is not pinned.
 pub const STREAM_PROVIDERS: [&str; 2] = ["missav", "sextb"];
 
+const CANARY_MIN_SEGMENTS: usize = 6;
+const CANARY_RANGE: &str = "bytes=0-65535";
+
 static EXTINF_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#EXTINF:([0-9]+(?:\.[0-9]+)?)").expect("extinf regex"));
-
-static STREAM_INF_HEIGHT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"EXT-X-STREAM-INF:.*RESOLUTION=\d+x(\d+)").expect("stream-inf height regex")
-});
-
-static EXT_X_KEY_ENCRYPTED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^#EXT-X-KEY:.*METHOD=([^,\s]+)").expect("ext-x-key regex")
-});
 
 /// A candidate alternate playlist to probe lazily if a segment of the chosen
 /// primary variant fails after retries.
@@ -165,10 +161,10 @@ pub async fn resolve_hls(
             }
         }
 
-        let ranked = rank_variants_with_heights(&cand_master, &master_txt, max_height);
+        let ranked = hls::rank_variants_with_meta(&cand_master, &master_txt, max_height);
         let has_fitting = ranked
             .iter()
-            .any(|(h, _)| h.is_none_or(|height| height <= max_height));
+            .any(|v| v.height.is_none_or(|height| height <= max_height));
         fetched_masters.push((cand_master, master_txt, idx == 0 && !first_master_failed));
 
         if has_fitting {
@@ -182,34 +178,55 @@ pub async fn resolve_hls(
 
     // Collect deduplicated variant list across fetched masters (preferring the first
     // master's URL for each variant path, while honoring `max_height` ordering).
-    let mut all_variants: Vec<(Option<u32>, String)> = Vec::new();
+    let mut ranked_variants: Vec<RankedVariant> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
     for (master_u, master_txt, _) in &fetched_masters {
-        for (h, url) in rank_variants_with_heights(master_u, master_txt, max_height) {
-            let key = canonical_variant_key(&url);
+        for v in hls::rank_variants_with_meta(master_u, master_txt, max_height) {
+            let key = canonical_variant_key(&v.url);
             if seen_keys.insert(key) {
-                all_variants.push((h, url));
+                ranked_variants.push(v);
             }
         }
     }
-    let ranked = sort_variants_for_max_height(&all_variants, max_height);
+    hls::sort_ranked_variants(&mut ranked_variants, max_height);
+    let all_variants: Vec<(Option<u32>, String)> = ranked_variants
+        .iter()
+        .map(|v| (v.height, v.url.clone()))
+        .collect();
 
     // For each variant in `max_height` preference order, try `c.surrit.com` before
     // `surrit.com` (unless `c.surrit.com` master already failed). This ensures that
     // if `c.surrit.com/480p` is 404 while `surrit.com/480p` is 200, we select
     // `surrit.com/480p` instead of jumping to `c.surrit.com/720p`.
-    for (height, url) in &ranked {
-        let host_attempts = variant_host_attempts(url, first_master_failed);
+    let mut canary_fallback: Option<(String, Option<u32>, f64, Vec<String>)> = None;
+    for v in &ranked_variants {
+        let host_attempts = variant_host_attempts(&v.url, first_master_failed);
         for attempt_url in host_attempts {
             match fetch_text(http, &attempt_url, Flavor::referer_for(&attempt_url)).await {
                 Ok(txt) if hls::is_playlist(&txt) => {
-                    return build_plan(
-                        &attempt_url,
-                        *height,
-                        &txt,
-                        &all_variants,
-                        &dead_playlists,
-                    );
+                    let (duration_secs, seg_urls) = match parse_media_playlist(&attempt_url, &txt) {
+                        Ok(parsed) => parsed,
+                        Err(e) => {
+                            debug!(variant = %attempt_url, "variant playlist rejected, trying next: {e}");
+                            dead_playlists.insert(attempt_url);
+                            last_err = Some(e);
+                            continue;
+                        }
+                    };
+                    if canary_probe(http, &seg_urls).await {
+                        return Ok(build_plan_from_parsed(
+                            &attempt_url,
+                            v.height,
+                            duration_secs,
+                            seg_urls,
+                            &all_variants,
+                            &dead_playlists,
+                        ));
+                    }
+                    debug!(variant = %attempt_url, segs = seg_urls.len(), "variant failed canary probe, trying next");
+                    if canary_fallback.is_none() {
+                        canary_fallback = Some((attempt_url, v.height, duration_secs, seg_urls));
+                    }
                 }
                 Ok(_) => {
                     debug!(variant = %attempt_url, "variant response was not an HLS playlist, trying next");
@@ -224,12 +241,59 @@ pub async fn resolve_hls(
         }
     }
 
+    if let Some((attempt_url, height, duration_secs, seg_urls)) = canary_fallback {
+        return Ok(build_plan_from_parsed(
+            &attempt_url,
+            height,
+            duration_secs,
+            seg_urls,
+            &all_variants,
+            &dead_playlists,
+        ));
+    }
+
     Err(last_err.unwrap_or_else(|| {
         eyre!(
             "no variant of {master_url} could be fetched ({} tried) — the stream may have expired",
-            ranked.len()
+            ranked_variants.len()
         )
     }))
+}
+
+/// Probe up to 2 segments (`N/2` and `N-1`) with a small byte range to detect
+/// variants whose playlist is still cached while origin segments are gone.
+/// Returns `true` when `seg_urls.len() < 6` or at least one probe succeeds with
+/// HTTP 200/206 and a valid MPEG-TS prefix.
+pub(crate) async fn canary_probe(http: &Client, seg_urls: &[String]) -> bool {
+    let n = seg_urls.len();
+    if n < CANARY_MIN_SEGMENTS {
+        return true;
+    }
+    for idx in [n / 2, n - 1] {
+        let url = &seg_urls[idx];
+        match fetch_range_bytes(http, url, Flavor::referer_for(url), CANARY_RANGE).await {
+            Ok((status, body))
+                if matches!(
+                    status,
+                    reqwest::StatusCode::OK | reqwest::StatusCode::PARTIAL_CONTENT
+                ) && hls::has_valid_ts_prefix(&body) =>
+            {
+                return true;
+            }
+            Ok((status, body)) => {
+                debug!(
+                    url = %url,
+                    status = status.as_u16(),
+                    len = body.len(),
+                    "canary probe failed"
+                );
+            }
+            Err(e) => {
+                debug!(url = %url, "canary probe request failed: {e}");
+            }
+        }
+    }
+    false
 }
 
 fn variant_host_attempts(url: &str, skip_c_surrit: bool) -> Vec<String> {
@@ -256,6 +320,7 @@ fn variant_host_attempts(url: &str, skip_c_surrit: bool) -> Vec<String> {
     }
 }
 
+#[cfg(test)]
 fn build_plan(
     variant_url: &str,
     height: Option<u32>,
@@ -264,7 +329,24 @@ fn build_plan(
     dead_playlists: &HashSet<String>,
 ) -> Result<ResolvedHls> {
     let (duration_secs, seg_urls) = parse_media_playlist(variant_url, playlist)?;
+    Ok(build_plan_from_parsed(
+        variant_url,
+        height,
+        duration_secs,
+        seg_urls,
+        all_variants,
+        dead_playlists,
+    ))
+}
 
+fn build_plan_from_parsed(
+    variant_url: &str,
+    height: Option<u32>,
+    duration_secs: f64,
+    seg_urls: Vec<String>,
+    all_variants: &[(Option<u32>, String)],
+    dead_playlists: &HashSet<String>,
+) -> ResolvedHls {
     let segments = seg_urls
         .into_iter()
         .enumerate()
@@ -278,7 +360,7 @@ fn build_plan(
     let fallback_variants =
         build_fallback_variants(variant_url, height, all_variants, dead_playlists);
 
-    Ok(ResolvedHls {
+    ResolvedHls {
         variant_url: variant_url.to_string(),
         variant_label: variant_label(height, variant_url),
         host: host_of(variant_url),
@@ -286,22 +368,17 @@ fn build_plan(
         duration_secs,
         segments,
         fallback_variants,
-    })
+    }
 }
 
 /// Parse a media playlist into `(total_duration_secs, resolved_segment_urls)`.
 ///
-/// Rejects encrypted streams (`EXT-X-KEY` with `METHOD != NONE`) and empty
-/// playlists. Used both for primary playlist planning and lazy fallback probing.
+/// Rejects encrypted streams (`EXT-X-KEY` with `METHOD != NONE`), fMP4 init
+/// segments (`EXT-X-MAP:`), and empty playlists. Used both for primary playlist
+/// planning and lazy fallback probing.
 pub fn parse_media_playlist(variant_url: &str, playlist: &str) -> Result<(f64, Vec<String>)> {
-    for line in playlist.lines() {
-        let trimmed = line.trim();
-        if let Some(caps) = EXT_X_KEY_ENCRYPTED.captures(trimmed) {
-            let method = &caps[1];
-            if !method.eq_ignore_ascii_case("NONE") {
-                bail!("encrypted HLS streams (EXT-X-KEY METHOD={method}) are not supported yet");
-            }
-        }
+    if let Some(reason) = hls::unsupported_playlist_reason(playlist) {
+        bail!("{reason}");
     }
 
     let base_dir = hls::dirname(variant_url);
@@ -462,86 +539,17 @@ pub fn order_fallback_variants(
         .collect()
 }
 
-/// Rank variants like `hls::rank_variants`, preserving each variant's declared height.
+/// Rank variants using `hls::rank_variants_with_meta`, preserving each variant's declared height.
+#[allow(dead_code)]
 pub fn rank_variants_with_heights(
     master_url: &str,
     master_text: &str,
     max_h: u32,
 ) -> Vec<(Option<u32>, String)> {
-    let base = hls::dirname(master_url);
-    let lines: Vec<&str> = master_text.lines().collect();
-    let mut variants: Vec<(Option<u32>, String)> = Vec::new();
-
-    for i in 0..lines.len() {
-        let Some(caps) = STREAM_INF_HEIGHT.captures(lines[i]) else {
-            continue;
-        };
-        let h: u32 = caps[1].parse().unwrap_or(0);
-        let next = lines.get(i + 1).map(|s| s.trim()).unwrap_or("");
-        if next.is_empty() || next.starts_with('#') {
-            continue;
-        }
-        let url = resolve_url(master_url, &base, next);
-        variants.push((Some(h), url));
-    }
-
-    if variants.is_empty() {
-        return vec![(None, master_url.to_string())];
-    }
-
-    sort_variants_for_max_height(&variants, max_h)
-}
-
-fn sort_variants_for_max_height(
-    variants: &[(Option<u32>, String)],
-    max_h: u32,
-) -> Vec<(Option<u32>, String)> {
-    let (mut fit, mut over): (Vec<_>, Vec<_>) = variants
-        .iter()
-        .cloned()
-        .partition(|(h, _)| h.is_none_or(|height| height <= max_h));
-    fit.sort_by_key(|(h, _)| std::cmp::Reverse(h.unwrap_or(0)));
-    over.sort_by_key(|(h, _)| h.unwrap_or(u32::MAX));
-    fit.into_iter().chain(over).collect()
-}
-
-/// Swap `surrit.com` ↔ `c.surrit.com` on a MissAV URL, or `None` for other hosts.
-pub fn sibling_surrit_url(url: &str) -> Option<String> {
-    if let Some(rest) = url
-        .strip_prefix("https://surrit.com/")
-        .or_else(|| url.strip_prefix("http://surrit.com/"))
-    {
-        return Some(format!("https://c.surrit.com/{rest}"));
-    }
-    if let Some(rest) = url
-        .strip_prefix("https://c.surrit.com/")
-        .or_else(|| url.strip_prefix("http://c.surrit.com/"))
-    {
-        return Some(format!("https://surrit.com/{rest}"));
-    }
-    None
-}
-
-fn is_bare_surrit(url: &str) -> bool {
-    url.starts_with("https://surrit.com/") || url.starts_with("http://surrit.com/")
-}
-
-fn is_c_surrit(url: &str) -> bool {
-    url.starts_with("https://c.surrit.com/") || url.starts_with("http://c.surrit.com/")
-}
-
-/// Canonical variant identity key ignoring `surrit.com` vs `c.surrit.com` host prefix.
-fn canonical_variant_key(url: &str) -> String {
-    if let Some(rest) = url
-        .strip_prefix("https://c.surrit.com/")
-        .or_else(|| url.strip_prefix("http://c.surrit.com/"))
-        .or_else(|| url.strip_prefix("https://surrit.com/"))
-        .or_else(|| url.strip_prefix("http://surrit.com/"))
-    {
-        format!("surrit:{rest}")
-    } else {
-        url.to_string()
-    }
+    hls::rank_variants_with_meta(master_url, master_text, max_h)
+        .into_iter()
+        .map(|v| (v.height, v.url))
+        .collect()
 }
 
 pub fn host_of(url: &str) -> String {
@@ -571,26 +579,6 @@ pub fn variant_label(height: Option<u32>, url: &str) -> String {
         }
     }
     "unknown".to_string()
-}
-
-fn resolve_url(page_url: &str, base_dir: &str, target: &str) -> String {
-    if target.starts_with("http://") || target.starts_with("https://") {
-        return target.to_string();
-    }
-    if target.starts_with('/')
-        && let Some(origin) = origin_of(page_url)
-    {
-        return format!("{origin}{target}");
-    }
-    format!("{base_dir}{}", target.trim_start_matches("./"))
-}
-
-fn origin_of(url: &str) -> Option<&str> {
-    let scheme_end = url.find("://")? + 3;
-    match url[scheme_end..].find('/') {
-        Some(idx) => Some(&url[..scheme_end + idx]),
-        None => Some(url),
-    }
 }
 
 #[cfg(test)]
@@ -812,5 +800,182 @@ seg0.ts
             Some("https://surrit.com/abc/480p/video.m3u8")
         );
         assert_eq!(sibling_surrit_url("https://example.com/a/video.m3u8"), None);
+    }
+
+    #[test]
+    fn rejects_ext_x_map_playlists() {
+        let playlist = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXTINF:4.0,
+seg0.m4s
+";
+        let err = parse_media_playlist("https://cdn.example/video.m3u8", playlist).unwrap_err();
+        assert!(err.to_string().contains("EXT-X-MAP"));
+    }
+
+    #[tokio::test]
+    async fn resolve_hls_skips_canary_rotted_variant_and_picks_healthy_variant() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let mut ts = vec![0x47u8];
+        ts.resize(188, 0x11);
+
+        let master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720
+720p/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=854x480
+480p/video.m3u8
+";
+        let media = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXTINF:4.0,
+video0.jpeg
+#EXTINF:4.0,
+video1.jpeg
+#EXTINF:4.0,
+video2.jpeg
+#EXTINF:4.0,
+video3.jpeg
+#EXTINF:4.0,
+video4.jpeg
+#EXTINF:4.0,
+video5.jpeg
+#EXT-X-ENDLIST
+";
+
+        let rotted_hits = Arc::new(AtomicUsize::new(0));
+        let rh = Arc::clone(&rotted_hits);
+        let ts_c = ts.clone();
+
+        let app = Router::new()
+            .route("/playlist.m3u8", get(move || async move { master }))
+            .route("/720p/video.m3u8", get(move || async move { media }))
+            .route("/480p/video.m3u8", get(move || async move { media }))
+            .route(
+                "/720p/{seg}",
+                get(move || {
+                    let rh = Arc::clone(&rh);
+                    async move {
+                        rh.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::FORBIDDEN, "<Error><Code>AccessDenied</Code></Error>")
+                    }
+                }),
+            )
+            .route(
+                "/480p/{seg}",
+                get(move || {
+                    let b = ts_c.clone();
+                    async move { (StatusCode::PARTIAL_CONTENT, b) }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hls = resolve_hls(&Client::new(), &format!("http://{addr}/playlist.m3u8"), 720)
+            .await
+            .unwrap();
+        assert_eq!(hls.height, Some(480));
+        assert_eq!(rotted_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn resolve_hls_falls_back_to_first_playlist_when_all_canaries_fail() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::Router;
+
+        let master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720
+720p/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=854x480
+480p/video.m3u8
+";
+        let media = "\
+#EXTM3U
+#EXTINF:4.0,
+video0.jpeg
+#EXTINF:4.0,
+video1.jpeg
+#EXTINF:4.0,
+video2.jpeg
+#EXTINF:4.0,
+video3.jpeg
+#EXTINF:4.0,
+video4.jpeg
+#EXTINF:4.0,
+video5.jpeg
+";
+        let app = Router::new()
+            .route("/playlist.m3u8", get(move || async move { master }))
+            .route("/720p/video.m3u8", get(move || async move { media }))
+            .route("/480p/video.m3u8", get(move || async move { media }))
+            .route(
+                "/720p/{seg}",
+                get(|| async { (StatusCode::FORBIDDEN, "bad") }),
+            )
+            .route(
+                "/480p/{seg}",
+                get(|| async { (StatusCode::OK, b"not-ts".as_slice()) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hls = resolve_hls(&Client::new(), &format!("http://{addr}/playlist.m3u8"), 720)
+            .await
+            .unwrap();
+        assert_eq!(hls.height, Some(720));
+    }
+
+    #[tokio::test]
+    async fn resolve_hls_skips_canary_probe_for_short_playlists() {
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let seg_hits = Arc::new(AtomicUsize::new(0));
+        let sh = Arc::clone(&seg_hits);
+        let media = "#EXTM3U\n#EXTINF:4.0,\nvideo0.jpeg\n#EXTINF:4.0,\nvideo1.jpeg\n#EXTINF:4.0,\nvideo2.jpeg\n";
+        let app = Router::new()
+            .route("/video.m3u8", get(move || async move { media }))
+            .route(
+                "/{seg}",
+                get(move || {
+                    let sh = Arc::clone(&sh);
+                    async move {
+                        sh.fetch_add(1, Ordering::SeqCst);
+                        b"not-ts".as_slice()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hls = resolve_hls(&Client::new(), &format!("http://{addr}/video.m3u8"), 720)
+            .await
+            .unwrap();
+        assert_eq!(hls.segments.len(), 3);
+        assert_eq!(seg_hits.load(Ordering::SeqCst), 0);
     }
 }

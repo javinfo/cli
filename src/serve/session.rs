@@ -1,11 +1,12 @@
 //! Opaque play sessions held by the serve daemon.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::flavor::Flavor;
+use super::flavor::{Flavor, SurritHostState};
 
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -26,9 +27,14 @@ pub struct Session {
     /// Alternate variant directories (same title, other heights) tried per
     /// segment when `base` returns 403/404 on an evicted CDN entry.
     pub alt_bases: Vec<String>,
-    /// Consecutive `BucketPunish` segments skipped with a TS null packet;
-    /// reset to 0 on every real segment so a completely dead stream still fails.
+    /// Consecutive hard origin-missing (`BucketPunish` / `AccessDenied`) segments
+    /// skipped with a TS null packet; reset to 0 on every real segment so a
+    /// completely dead stream still fails.
     pub consecutive_gaps: u8,
+    /// Per-session adaptive `surrit.com` ↔ `c.surrit.com` host state.
+    pub host_state: Arc<SurritHostState>,
+    /// Original segment extension for MissAV playlists (`".jpeg"` or `".jpg"`).
+    pub seg_ext: String,
     /// Resolved absolute segment URLs, indexed by the N in `videoN.ts`. Empty on
     /// the missav path, which derives each URL from `base` + name instead.
     pub segments: Vec<String>,
@@ -216,6 +222,8 @@ mod tests {
             base: None,
             alt_bases: vec![],
             consecutive_gaps: 0,
+            host_state: Arc::new(SurritHostState::new(false)),
+            seg_ext: ".jpeg".to_string(),
             segments: vec![],
             created_at: Instant::now(),
             expires_at: Some(Instant::now() - Duration::from_secs(1)),

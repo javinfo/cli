@@ -25,7 +25,8 @@ use crate::util::http::build_client_with_proxy;
 use self::aria2c::Aria2cOptions;
 use self::builtin::format_bytes;
 use self::http::{
-    fetch_cover, BridgedSegments, SegmentFetcher, SegmentFetcherConfig, SubstitutedSegment,
+    cover_candidates, fetch_cover_candidates, BridgedSegments, SegmentFetcher,
+    SegmentFetcherConfig, SubstitutedSegment,
 };
 
 const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
@@ -297,15 +298,18 @@ pub async fn run(opts: &DownloadOptions) -> Result<DownloadSummary> {
 
     // 6. Download cover image (non-fatal if upstream artwork fails).
     let cover_path = if !opts.no_cover {
-        let cover_url = movie.result.as_ref().and_then(|r| {
-            r.jacket_full_url
-                .as_deref()
-                .or(r.jacket_thumb_url.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
-        if let Some(url) = cover_url {
-            match fetch_cover(&http_client, url).await {
+        let candidates = movie
+            .result
+            .as_ref()
+            .map(|r| {
+                cover_candidates(
+                    r.jacket_full_url.as_deref(),
+                    r.jacket_thumb_url.as_deref(),
+                )
+            })
+            .unwrap_or_default();
+        if !candidates.is_empty() {
+            match fetch_cover_candidates(&http_client, &candidates).await {
                 Ok(bytes) => match write_atomic(&layout.cover, &bytes).await {
                     Ok(()) => Some(layout.cover.display().to_string()),
                     Err(e) => {
@@ -314,7 +318,10 @@ pub async fn run(opts: &DownloadOptions) -> Result<DownloadSummary> {
                     }
                 },
                 Err(e) => {
-                    warn!("could not download cover image ({url}): {e}");
+                    warn!(
+                        "could not download cover image ({}): {e}",
+                        candidates.join(", ")
+                    );
                     None
                 }
             }
@@ -785,6 +792,7 @@ video2.jpeg
             fallback_mode: SegmentFallbackMode::AnyVariant,
             deferred_backoff: vec![Duration::from_millis(1); 3],
             forced_fail_segments: HashSet::new(),
+            initial_prefer_c_surrit: false,
         };
         let fetcher = Arc::new(SegmentFetcher::with_config(client.clone(), cfg));
         let part_any = tmp.join("part-any");
@@ -814,6 +822,7 @@ video2.jpeg
             fallback_mode: SegmentFallbackMode::SameVariant,
             deferred_backoff: vec![Duration::from_millis(1); 3],
             forced_fail_segments: HashSet::new(),
+            initial_prefer_c_surrit: false,
         };
         let fetcher_same = Arc::new(SegmentFetcher::with_config(client.clone(), cfg_same));
         let part_same = tmp.join("part-same");
@@ -876,6 +885,7 @@ video2.jpeg
             fallback_mode: SegmentFallbackMode::AnyVariant,
             deferred_backoff: vec![Duration::from_millis(1); 3],
             forced_fail_segments: forced,
+            initial_prefer_c_surrit: false,
         };
         let fetcher_hook = Arc::new(SegmentFetcher::with_config(client.clone(), cfg_hook));
         let part_hook = tmp.join("part-hook");
@@ -908,6 +918,7 @@ video2.jpeg
             fallback_mode: SegmentFallbackMode::None,
             deferred_backoff: vec![Duration::from_millis(1); 2],
             forced_fail_segments: HashSet::new(),
+            initial_prefer_c_surrit: false,
         };
         let fetcher_dead = Arc::new(SegmentFetcher::with_config(client, cfg_dead));
         let part_dead = tmp.join("part-dead");

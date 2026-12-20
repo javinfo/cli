@@ -92,7 +92,7 @@ pub fn resolve(players: &BTreeMap<String, String>, name: &str) -> Result<PathBuf
     bail!(
         "player `{name}` not found on PATH or in config\n{}",
         format_available(players)
-    )
+    );
 }
 
 /// Spawn the player with `url` and return immediately (detached).
@@ -112,7 +112,13 @@ pub fn launch(exe: &Path, url: &str) -> Result<()> {
         "ffplay" => {
             cmd.arg("-loglevel").arg("error").arg(url);
         }
-        // mpv, iina, celluloid, smplayer, …
+        "mpv" => {
+            cmd.arg("--cache=yes")
+                .arg("--cache-on-disk=yes")
+                .arg("--demuxer-lavf-o=hls_playlist_type=vod,extension_picky=0,reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5")
+                .arg(url);
+        }
+        // iina, celluloid, smplayer, …
         _ => {
             cmd.arg(url);
         }

@@ -251,6 +251,8 @@ async fn handle_open(state: &AppState, p: OpenParams) -> ControlResponse {
         base: None,
         alt_bases: Vec::new(),
         consecutive_gaps: 0,
+        host_state: std::sync::Arc::new(crate::serve::flavor::SurritHostState::new(false)),
+        seg_ext: ".jpeg".to_string(),
         segments: Vec::new(),
         created_at: std::time::Instant::now(),
         expires_at: session::ttl_from_hours(p.ttl_hours),
@@ -322,24 +324,36 @@ pub async fn rpc(sock: &Path, req: &ControlRequest) -> Result<ControlResponse> {
 pub async fn rpc_open(sock: &Path, req: ControlRequest) -> Result<OpenResponse> {
     match rpc(sock, &req).await? {
         ControlResponse::Open(r) => Ok(r),
-        ControlResponse::Err { error } => bail!("serve daemon refused open: {error}"),
-        other => bail!("serve daemon returned an unexpected reply for open: {other:?}"),
+        ControlResponse::Err { error } => {
+            bail!("serve daemon refused open: {error}");
+        }
+        other => {
+            bail!("serve daemon returned an unexpected reply for open: {other:?}");
+        }
     }
 }
 
 pub async fn rpc_status(sock: &Path) -> Result<StatusResponse> {
     match rpc(sock, &ControlRequest::Status).await? {
         ControlResponse::Status(r) => Ok(r),
-        ControlResponse::Err { error } => bail!("serve daemon refused status: {error}"),
-        other => bail!("serve daemon returned an unexpected reply for status: {other:?}"),
+        ControlResponse::Err { error } => {
+            bail!("serve daemon refused status: {error}");
+        }
+        other => {
+            bail!("serve daemon returned an unexpected reply for status: {other:?}");
+        }
     }
 }
 
 pub async fn rpc_stop(sock: &Path) -> Result<()> {
     match rpc(sock, &ControlRequest::Stop).await? {
         ControlResponse::Stop(_) => Ok(()),
-        ControlResponse::Err { error } => bail!("serve daemon refused stop: {error}"),
-        other => bail!("serve daemon returned an unexpected reply for stop: {other:?}"),
+        ControlResponse::Err { error } => {
+            bail!("serve daemon refused stop: {error}");
+        }
+        other => {
+            bail!("serve daemon returned an unexpected reply for stop: {other:?}");
+        }
     }
 }
 

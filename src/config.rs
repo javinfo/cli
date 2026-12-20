@@ -140,9 +140,11 @@ impl Config {
         }
         match self.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
             Some(key) => Ok(key.to_string()),
-            None => bail!(
-                "no API key set — run `javinfo login` or export {ENV_API_KEY} (get a key at https://app.javinfo.dev)"
-            ),
+            None => {
+                bail!(
+                    "no API key set — run `javinfo login` or export {ENV_API_KEY} (get a key at https://app.javinfo.dev)"
+                );
+            }
         }
     }
 

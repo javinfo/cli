@@ -1,12 +1,22 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-static STREAM_INF: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"EXT-X-STREAM-INF:.*RESOLUTION=\d+x(\d+)").expect("stream-inf regex")
+static STREAM_INF_HEIGHT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"RESOLUTION=\d+x(\d+)").expect("stream-inf height regex"));
+
+static STREAM_INF_BANDWIDTH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[,:\s])BANDWIDTH=(\d+)").expect("stream-inf bandwidth regex")
+});
+
+static EXT_X_KEY_ENCRYPTED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^#EXT-X-KEY:.*METHOD=([^,\s]+)").expect("ext-x-key regex")
 });
 
 static JPEG_SEG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^(video\d+)\.jpe?g\s*$").expect("jpeg segment regex"));
+
+static MISSAV_SEG_EXT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^video\d+\.(jpe?g)\s*$").expect("missav seg ext regex"));
 
 static TS_SEG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^video\d+\.ts\s*$").expect("ts segment regex"));
@@ -15,46 +25,148 @@ static EMBED_M3U8: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"https?://[^\s"'\\<>]+\.m3u8[^\s"'\\<>]*"#).expect("embed playlist regex")
 });
 
-/// Rank the HLS variants by preference: the tallest that fits `max_h` first,
-/// then the shorter fits, then anything over the cap shortest-first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RankedVariant {
+    pub height: Option<u32>,
+    pub bandwidth: u64,
+    pub url: String,
+}
+
+/// Rank the HLS variants by preference: fitting known heights descending
+/// (`height DESC, bandwidth DESC`), then unknown-height entries by
+/// `bandwidth DESC`, then over-cap variants (`height ASC, bandwidth DESC`).
 ///
 /// A list rather than one pick because a master routinely advertises variants
 /// that are already gone — sextb's 1080 link 404s on titles whose 720 and 480
 /// links serve fine — so the caller walks down until a fetch succeeds.
 pub fn rank_variants(master_url: &str, master_text: &str, max_h: u32) -> Vec<String> {
+    rank_variants_with_meta(master_url, master_text, max_h)
+        .into_iter()
+        .map(|v| v.url)
+        .collect()
+}
+
+pub fn rank_variants_with_meta(
+    master_url: &str,
+    master_text: &str,
+    max_h: u32,
+) -> Vec<RankedVariant> {
     let base = dirname(master_url);
     // `lines()` handles both LF and CRLF; splitting on ['\r','\n'] would leave an
     // empty token between \r and \n and push each variant URL to i+2, skipping it.
     let lines: Vec<&str> = master_text.lines().collect();
-    let mut variants: Vec<(u32, String)> = Vec::new();
+    let mut variants: Vec<RankedVariant> = Vec::new();
 
     for i in 0..lines.len() {
-        let Some(caps) = STREAM_INF.captures(lines[i]) else {
+        let line = lines[i].trim();
+        if !line.starts_with("#EXT-X-STREAM-INF:") {
             continue;
-        };
-        let h: u32 = caps[1].parse().unwrap_or(0);
+        }
+        let height = STREAM_INF_HEIGHT
+            .captures(line)
+            .and_then(|caps| caps[1].parse::<u32>().ok());
+        let bandwidth = STREAM_INF_BANDWIDTH
+            .captures(line)
+            .and_then(|caps| caps[1].parse::<u64>().ok())
+            .unwrap_or(0);
         let next = lines.get(i + 1).map(|s| s.trim()).unwrap_or("");
         if next.is_empty() || next.starts_with('#') {
             continue;
         }
-        let url = if next.starts_with("http") {
-            next.to_string()
-        } else {
-            format!("{base}{next}")
-        };
-        variants.push((h, url));
+        let url = resolve_url(master_url, &base, next);
+        variants.push(RankedVariant {
+            height,
+            bandwidth,
+            url,
+        });
     }
 
     if variants.is_empty() {
-        return vec![master_url.to_string()];
+        return vec![RankedVariant {
+            height: None,
+            bandwidth: 0,
+            url: master_url.to_string(),
+        }];
     }
 
-    let (mut fit, mut over): (Vec<_>, Vec<_>) =
-        variants.into_iter().partition(|(h, _)| *h <= max_h);
-    fit.sort_by_key(|(h, _)| std::cmp::Reverse(*h));
-    over.sort_by_key(|(h, _)| *h);
+    sort_ranked_variants(&mut variants, max_h);
+    variants
+}
 
-    fit.into_iter().chain(over).map(|(_, url)| url).collect()
+pub fn sort_ranked_variants(variants: &mut [RankedVariant], max_h: u32) {
+    variants.sort_by_key(|a| variant_sort_key(a, max_h));
+}
+
+fn variant_sort_key(
+    v: &RankedVariant,
+    max_h: u32,
+) -> (u8, std::cmp::Reverse<u32>, u32, std::cmp::Reverse<u64>) {
+    match v.height {
+        Some(h) if h <= max_h => (0, std::cmp::Reverse(h), 0, std::cmp::Reverse(v.bandwidth)),
+        None => (1, std::cmp::Reverse(0), 0, std::cmp::Reverse(v.bandwidth)),
+        Some(h) => (2, std::cmp::Reverse(0), h, std::cmp::Reverse(v.bandwidth)),
+    }
+}
+
+/// Resolve an absolute, root-relative (`/path`), or directory-relative URL.
+pub fn resolve_url(page_url: &str, base_dir: &str, target: &str) -> String {
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return target.to_string();
+    }
+    if target.starts_with('/')
+        && let Some(origin) = origin_of(page_url)
+    {
+        return format!("{origin}{target}");
+    }
+    format!("{base_dir}{}", target.trim_start_matches("./"))
+}
+
+fn origin_of(url: &str) -> Option<&str> {
+    let scheme_end = url.find("://")? + 3;
+    match url[scheme_end..].find('/') {
+        Some(idx) => Some(&url[..scheme_end + idx]),
+        None => Some(url),
+    }
+}
+
+/// Return a reason when a media playlist requires unsupported HLS features:
+/// encrypted segments (`EXT-X-KEY` with `METHOD != NONE`) or fMP4 init segments
+/// (`EXT-X-MAP:`).
+pub fn unsupported_playlist_reason(playlist: &str) -> Option<String> {
+    for line in playlist.lines() {
+        let trimmed = line.trim();
+        if let Some(caps) = EXT_X_KEY_ENCRYPTED.captures(trimmed) {
+            let method = &caps[1];
+            if !method.eq_ignore_ascii_case("NONE") {
+                return Some(format!(
+                    "encrypted HLS streams (EXT-X-KEY METHOD={method}) are not supported yet"
+                ));
+            }
+        }
+        if trimmed
+            .get(..11)
+            .is_some_and(|p| p.eq_ignore_ascii_case("#EXT-X-MAP:"))
+        {
+            return Some(
+                "fMP4 HLS streams (EXT-X-MAP init segments) are not supported yet".to_string(),
+            );
+        }
+    }
+    None
+}
+
+/// Detect whether a MissAV playlist uses `.jpg` or `.jpeg` segment names.
+pub fn detect_missav_seg_ext(playlist: &str) -> String {
+    match MISSAV_SEG_EXT.captures(playlist) {
+        Some(caps) if caps[1].eq_ignore_ascii_case("jpg") => ".jpg".to_string(),
+        _ => ".jpeg".to_string(),
+    }
+}
+
+/// True when `buf` looks like valid MPEG-TS (at least one 188-byte packet
+/// starting with `0x47`, or a disguised header followed by consecutive sync bytes).
+pub fn has_valid_ts_prefix(buf: &[u8]) -> bool {
+    (buf.len() >= 188 && buf[0] == 0x47) || fake_header_len(buf) > 0
 }
 
 /// True when a fetched body is an HLS playlist rather than a page.
@@ -154,6 +266,15 @@ pub const TS_NULL_PACKET: [u8; 188] = {
 pub fn is_bucket_punish(body: &[u8]) -> bool {
     body.windows(b"BucketPunish".len())
         .any(|w| w == b"BucketPunish")
+}
+
+/// True when an upstream 403 body indicates the object is missing at origin
+/// (Alibaba Cloud OSS `BucketPunish` or `AccessDenied`).
+pub fn is_hard_origin_missing(body: &[u8]) -> bool {
+    is_bucket_punish(body)
+        || body
+            .windows(b"AccessDenied".len())
+            .any(|w| w == b"AccessDenied")
 }
 
 /// Alternate variant base directories from a ranked variant list, preserving
@@ -374,8 +495,76 @@ https://lh3.googleusercontent.com/d/183IFbQf2EkYRvZ0lmtbH5VTmwK-du5XG=d\n";
     fn detects_oss_bucket_punish_body() {
         let xml = b"<?xml version=\"1.0\"?><Error><Code>BucketPunish</Code></Error>";
         assert!(is_bucket_punish(xml));
+        assert!(is_hard_origin_missing(xml));
         assert!(!is_bucket_punish(b"<html>403 Forbidden</html>"));
         assert!(!is_bucket_punish(b""));
+    }
+
+    #[test]
+    fn detects_access_denied_as_hard_origin_missing() {
+        let xml = b"<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code></Error>";
+        assert!(!is_bucket_punish(xml));
+        assert!(is_hard_origin_missing(xml));
+        assert!(!is_hard_origin_missing(b"<html>403 Forbidden</html>"));
+    }
+
+    #[test]
+    fn ranks_variants_with_bandwidth_tiebreak_missing_resolution_and_root_relative_url() {
+        let master = r#"#EXTM3U
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=5000000,BANDWIDTH=1200000,RESOLUTION=1280x720
+/720-low/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720
+720-high/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=900000
+audio-or-unknown-low/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000
+audio-or-unknown-high/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1920x1080
+1080-low/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080
+1080-high/video.m3u8
+"#;
+        let urls = rank_variants("https://cdn.example/a/playlist.m3u8", master, 720);
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example/a/720-high/video.m3u8",
+                "https://cdn.example/720-low/video.m3u8",
+                "https://cdn.example/a/audio-or-unknown-high/video.m3u8",
+                "https://cdn.example/a/audio-or-unknown-low/video.m3u8",
+                "https://cdn.example/a/1080-high/video.m3u8",
+                "https://cdn.example/a/1080-low/video.m3u8",
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_encrypted_and_ext_x_map_playlists() {
+        assert_eq!(unsupported_playlist_reason("#EXTM3U\n#EXT-X-KEY:METHOD=NONE\nseg.ts\n"), None);
+        assert!(
+            unsupported_playlist_reason("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\nseg.ts\n")
+                .unwrap()
+                .contains("AES-128")
+        );
+        assert!(
+            unsupported_playlist_reason("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\nseg.m4s\n")
+                .unwrap()
+                .contains("EXT-X-MAP")
+        );
+    }
+
+    #[test]
+    fn detects_missav_segment_extension_and_ts_prefix() {
+        assert_eq!(detect_missav_seg_ext("#EXTM3U\nvideo0.jpg\n"), ".jpg");
+        assert_eq!(detect_missav_seg_ext("#EXTM3U\nvideo0.JPG\r\n"), ".jpg");
+        assert_eq!(detect_missav_seg_ext("#EXTM3U\nvideo0.jpeg\n"), ".jpeg");
+        assert_eq!(detect_missav_seg_ext("#EXTM3U\n"), ".jpeg");
+
+        let mut ts = vec![0x47u8];
+        ts.resize(188, 0);
+        assert!(has_valid_ts_prefix(&ts));
+        assert!(!has_valid_ts_prefix(&ts[..100]));
+        assert!(!has_valid_ts_prefix(b"not-a-ts-segment"));
     }
 
     #[test]

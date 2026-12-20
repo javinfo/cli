@@ -190,8 +190,16 @@ pub async fn download_segments(
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "signal".into());
+        let log_path = part_dir.join("aria2c.log");
+        let details = tokio::fs::read_to_string(&log_path)
+            .await
+            .ok()
+            .map(|text| extract_aria2c_log_errors(&text))
+            .filter(|lines| !lines.is_empty())
+            .map(|lines| format!("\n{}", lines.join("\n")))
+            .unwrap_or_default();
         bail!(
-            "aria2c exited with status {code} — partial segments kept in {} (re-run to resume)",
+            "aria2c exited with status {code} — partial segments kept in {} (re-run to resume){details}",
             part_dir.display()
         );
     }
@@ -243,13 +251,36 @@ async fn serve_segment(
     }
 }
 
+const MAX_LOG_ERROR_LINES: usize = 5;
+
+/// Extract up to 5 unique lines containing `ERROR` or `errorCode` from `aria2c.log`.
+pub fn extract_aria2c_log_errors(log_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in log_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !(trimmed.contains("ERROR") || trimmed.contains("errorCode")) {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_LOG_ERROR_LINES {
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub fn build_aria2c_args(part_dir: &Path, input_path: &Path, opts: &Aria2cOptions) -> Vec<String> {
     let j = opts.concurrency.clamp(1, 64);
     let x = opts.connections.unwrap_or(16).clamp(1, 16);
+    let log_path = part_dir.join("aria2c.log");
 
     let mut args = vec![
         format!("--dir={}", part_dir.display()),
         format!("--input-file={}", input_path.display()),
+        format!("--log={}", log_path.display()),
+        "--log-level=error".to_string(),
         "--no-proxy=127.0.0.1,localhost".to_string(),
         "--allow-overwrite=true".to_string(),
         "--auto-file-renaming=false".to_string(),
@@ -313,7 +344,36 @@ mod tests {
         assert!(args.contains(&"--min-split-size=1M".to_string()));
         assert!(args.contains(&"--max-overall-download-limit=10M".to_string()));
         assert!(args.contains(&"--no-proxy=127.0.0.1,localhost".to_string()));
+        assert!(args.contains(&"--log=/tmp/part/aria2c.log".to_string()));
+        assert!(args.contains(&"--log-level=error".to_string()));
+        let log_idx = args.iter().position(|a| a == "--log=/tmp/part/aria2c.log").unwrap();
+        assert!(log_idx < args.len() - 2);
         assert_eq!(args[args.len() - 2], "--retry-wait=5");
         assert_eq!(args[args.len() - 1], "--file-allocation=none");
+    }
+
+    #[test]
+    fn extracts_unique_error_lines_from_aria2c_log() {
+        let log = "\
+2026-01-01 00:00:00 [INFO] starting download
+2026-01-01 00:00:01 [ERROR] CUID#7 - Download aborted. URI=http://127.0.0.1/seg/1
+2026-01-01 00:00:01 [ERROR] CUID#7 - Download aborted. URI=http://127.0.0.1/seg/1
+2026-01-01 00:00:02 [NOTICE] errorCode=22 HTTP/1.1 502 Bad Gateway
+2026-01-01 00:00:03 [ERROR] err 2
+2026-01-01 00:00:04 [ERROR] err 3
+2026-01-01 00:00:05 [ERROR] err 4
+2026-01-01 00:00:06 [ERROR] err 5
+";
+        let errs = extract_aria2c_log_errors(log);
+        assert_eq!(errs.len(), 5);
+        assert_eq!(
+            errs[0],
+            "2026-01-01 00:00:01 [ERROR] CUID#7 - Download aborted. URI=http://127.0.0.1/seg/1"
+        );
+        assert_eq!(
+            errs[1],
+            "2026-01-01 00:00:02 [NOTICE] errorCode=22 HTTP/1.1 502 Bad Gateway"
+        );
+        assert!(!errs.iter().any(|l| l.contains("err 5")));
     }
 }

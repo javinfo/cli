@@ -5,10 +5,13 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use regex::Regex;
-use std::sync::LazyLock;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 use tracing::{error, info};
 
-use crate::serve::flavor::Flavor;
+use crate::download::resolve::canary_probe;
+use crate::serve::flavor::{is_bare_surrit, is_c_surrit, sibling_surrit_url, Flavor, SurritHostState};
 use crate::serve::hls::{
     self, count_ts_segments, rewrite_absolute_segments, rewrite_segment_names,
 };
@@ -143,6 +146,7 @@ async fn resolve_playlist(
 
     let candidates = Flavor::master_candidates(&master);
     let mut resolved = None;
+    let mut canary_fallback: Option<(String, String, Vec<String>, Flavor)> = None;
     let mut last_err: Option<color_eyre::eyre::Report> = None;
 
     'candidates: for cand in candidates {
@@ -188,8 +192,26 @@ async fn resolve_playlist(
         for url in &ranked {
             match fetch_text(&state.client, url, Flavor::referer_for(url)).await {
                 Ok(txt) if hls::is_playlist(&txt) => {
-                    resolved = Some((url.clone(), txt, ranked, cand_flavor));
-                    break 'candidates;
+                    if let Some(reason) = hls::unsupported_playlist_reason(&txt) {
+                        info!(variant = %url, "skipping unsupported variant: {reason}");
+                        last_err = Some(color_eyre::eyre::eyre!("{reason}"));
+                        continue;
+                    }
+                    let base_dir = hls::dirname(url);
+                    let seg_urls: Vec<String> = txt
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                        .map(|line| hls::resolve_url(url, &base_dir, line))
+                        .collect();
+                    if canary_probe(&state.client, &seg_urls).await {
+                        resolved = Some((url.clone(), txt, ranked, cand_flavor));
+                        break 'candidates;
+                    }
+                    info!(variant = %url, segs = seg_urls.len(), "variant failed canary probe, trying next");
+                    if canary_fallback.is_none() {
+                        canary_fallback = Some((url.clone(), txt, ranked.clone(), cand_flavor));
+                    }
                 }
                 Ok(_) => {
                     info!(variant = %url, "variant response was not an HLS playlist, trying the next");
@@ -203,7 +225,7 @@ async fn resolve_playlist(
         ));
     }
 
-    let Some((variant_url, variant_txt, ranked, flavor)) = resolved else {
+    let Some((variant_url, variant_txt, ranked, flavor)) = resolved.or(canary_fallback) else {
         return Err(PlaylistError::Other(last_err.unwrap_or_else(|| {
             color_eyre::eyre::eyre!("could not resolve playlist {master}")
         })));
@@ -214,20 +236,22 @@ async fn resolve_playlist(
     // segment on bare `surrit.com` can fall back to another height.
     // sextb: segments are absolute signed URLs on a foreign host, so the table
     // of resolved URLs rides in the session instead of a base directory.
-    let (body, base, alt_bases, segments) = match flavor {
+    let (body, base, alt_bases, segments, seg_ext) = match flavor {
         Flavor::Missav => {
             let primary = hls::dirname(&variant_url);
             let alts = hls::alt_bases(&ranked, &primary);
+            let ext = hls::detect_missav_seg_ext(&variant_txt);
             (
                 rewrite_segment_names(&variant_txt),
                 Some(primary),
                 alts,
                 Vec::new(),
+                ext,
             )
         }
         Flavor::Sextb => {
             let (body, urls) = rewrite_absolute_segments(&variant_txt);
-            (body, None, Vec::new(), urls)
+            (body, None, Vec::new(), urls, ".jpeg".to_string())
         }
     };
 
@@ -239,6 +263,8 @@ async fn resolve_playlist(
         s.base = base;
         s.alt_bases = alt_bases;
         s.consecutive_gaps = 0;
+        s.host_state = Arc::new(SurritHostState::new(is_c_surrit(&variant_url)));
+        s.seg_ext = seg_ext;
         s.segments = segments;
         // `segment()` reads the flavor back out, so an embed-resolved one has to
         // land here or the bodies get handled as missav's.
@@ -249,15 +275,16 @@ async fn resolve_playlist(
     Ok((body, variant_url, segs, filename))
 }
 
+struct MissavPlan {
+    primary: String,
+    alts: Vec<String>,
+    had_gaps: bool,
+    host_state: Arc<SurritHostState>,
+}
+
 enum SegmentPlan {
-    Missav {
-        primary: String,
-        alts: Vec<String>,
-        had_gaps: bool,
-    },
-    Sextb {
-        url: String,
-    },
+    Missav(MissavPlan),
+    Sextb { url: String },
 }
 
 fn ts_response(body: Body) -> Response {
@@ -275,13 +302,204 @@ async fn reset_gaps(state: &AppState, token: &str) {
     }
 }
 
+fn is_transient_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn push_missav_candidates(
+    out: &mut Vec<String>,
+    url: &str,
+    host_state: &SurritHostState,
+    tried: &HashSet<String>,
+) {
+    let rewritten = host_state.rewrite_url(url);
+    if !tried.contains(&rewritten) && !out.contains(&rewritten) {
+        out.push(rewritten.clone());
+    }
+    if let Some(sib) = sibling_surrit_url(&rewritten)
+        && !(is_c_surrit(&sib) && host_state.is_c_surrit_blocked())
+        && !tried.contains(&sib)
+        && !out.contains(&sib)
+    {
+        out.push(sib);
+    }
+}
+
+async fn fetch_missav_segment<F, Fut>(
+    state: &AppState,
+    token: &str,
+    file: &str,
+    plan: MissavPlan,
+    mut fetch: F,
+) -> Response
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = color_eyre::eyre::Result<(StatusCode, bytes::Bytes)>>,
+{
+    let MissavPlan {
+        primary,
+        alts,
+        had_gaps,
+        host_state,
+    } = plan;
+    let effective_primary = host_state.rewrite_url(&primary);
+    let mut tried = HashSet::new();
+    tried.insert(effective_primary.clone());
+
+    let (mut hard_missing, mut last_status, seed_fallback) =
+        match fetch(effective_primary.clone()).await {
+            Ok((status, buf)) if status.is_success() => {
+                if had_gaps {
+                    reset_gaps(state, token).await;
+                }
+                info!(
+                    token = %short(token),
+                    file = %file,
+                    kib = format!("{:.0}", buf.len() as f64 / 1024.0),
+                    skipped = 0,
+                    "SEG 200"
+                );
+                return ts_response(Body::from(buf));
+            }
+            Ok((StatusCode::TOO_MANY_REQUESTS, _)) if is_c_surrit(&effective_primary) => {
+                host_state.record_c_surrit_429();
+                info!(
+                    token = %short(token),
+                    file = %file,
+                    url = %effective_primary,
+                    "c.surrit.com returned 429; locking off and retrying bare surrit.com"
+                );
+                (false, StatusCode::TOO_MANY_REQUESTS, true)
+            }
+            Ok((status, body))
+                if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) =>
+            {
+                let hm = status == StatusCode::FORBIDDEN && hls::is_hard_origin_missing(&body);
+                if hm && is_bare_surrit(&effective_primary) {
+                    host_state.record_bare_hard_403();
+                }
+                (hm, status, true)
+            }
+            Ok((status, _)) => {
+                info!(token = %short(token), file = %file, status = status.as_u16(), "SEG");
+                return status.into_response();
+            }
+            Err(e) => {
+                error!(token = %short(token), file = %file, "ERR segment {e:#}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            }
+        };
+
+    if seed_fallback {
+        let mut queue = Vec::new();
+        push_missav_candidates(&mut queue, &effective_primary, &host_state, &tried);
+        for alt in &alts {
+            push_missav_candidates(&mut queue, alt, &host_state, &tried);
+        }
+
+        let mut i = 0;
+        while i < queue.len() {
+            let raw_url = queue[i].clone();
+            i += 1;
+            let cand_url = host_state.rewrite_url(&raw_url);
+            if !tried.insert(cand_url.clone()) {
+                continue;
+            }
+            if is_c_surrit(&cand_url) && host_state.is_c_surrit_blocked() {
+                continue;
+            }
+            match fetch(cand_url.clone()).await {
+                Ok((st, buf)) if st.is_success() => {
+                    if had_gaps {
+                        reset_gaps(state, token).await;
+                    }
+                    info!(
+                        token = %short(token),
+                        file = %file,
+                        kib = format!("{:.0}", buf.len() as f64 / 1024.0),
+                        alt = true,
+                        "SEG 200"
+                    );
+                    return ts_response(Body::from(buf));
+                }
+                Ok((StatusCode::TOO_MANY_REQUESTS, _)) if is_c_surrit(&cand_url) => {
+                    host_state.record_c_surrit_429();
+                    info!(
+                        token = %short(token),
+                        file = %file,
+                        url = %cand_url,
+                        "c.surrit.com fallback returned 429; locking off"
+                    );
+                    if let Some(bare) = sibling_surrit_url(&cand_url)
+                        && !tried.contains(&bare)
+                    {
+                        queue.insert(i, bare);
+                    }
+                    last_status = StatusCode::TOO_MANY_REQUESTS;
+                }
+                Ok((st, b)) => {
+                    if st == StatusCode::FORBIDDEN && hls::is_hard_origin_missing(&b) {
+                        hard_missing = true;
+                        if is_bare_surrit(&cand_url) {
+                            host_state.record_bare_hard_403();
+                        }
+                    }
+                    last_status = st;
+                }
+                Err(e) => {
+                    info!(
+                        token = %short(token),
+                        file = %file,
+                        alt_url = %cand_url,
+                        "alt segment fetch failed: {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    // If every variant is missing at origin (`BucketPunish` / `AccessDenied`),
+    // bridge up to MAX_CONSECUTIVE_GAPS isolated holes with a TS null packet so
+    // VLC advances to the next cached segment instead of aborting.
+    if hard_missing {
+        let gap = {
+            let mut store = state.sessions.write().await;
+            store.get_mut(token).and_then(|s| {
+                if s.consecutive_gaps < MAX_CONSECUTIVE_GAPS {
+                    s.consecutive_gaps += 1;
+                    Some(s.consecutive_gaps)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(gap) = gap {
+            info!(
+                token = %short(token),
+                file = %file,
+                gap,
+                "SEG 200 gap (all variants missing at origin)"
+            );
+            return ts_response(Body::from(hls::TS_NULL_PACKET.as_slice()));
+        }
+    }
+
+    info!(
+        token = %short(token),
+        file = %file,
+        status = last_status.as_u16(),
+        "SEG"
+    );
+    last_status.into_response()
+}
+
 async fn segment(state: AppState, token: String, file: String) -> Response {
     let plan = {
         let store = state.sessions.read().await;
         store.get(&token).and_then(|s| match s.flavor {
             // Disguise is name-only: swap the extension back and append to base.
             Flavor::Missav => {
-                let upstream_name = file.replacen(".ts", ".jpeg", 1);
+                let upstream_name = file.replacen(".ts", &s.seg_ext, 1);
                 let primary = s
                     .base
                     .as_ref()
@@ -291,11 +509,12 @@ async fn segment(state: AppState, token: String, file: String) -> Response {
                     .iter()
                     .map(|base| format!("{base}{upstream_name}"))
                     .collect();
-                Some(SegmentPlan::Missav {
+                Some(SegmentPlan::Missav(MissavPlan {
                     primary,
                     alts,
                     had_gaps: s.consecutive_gaps > 0,
-                })
+                    host_state: Arc::clone(&s.host_state),
+                }))
             }
             // Disguise is a signed absolute URL: look it up by the name's index.
             Flavor::Sextb => hls::segment_index(&file)
@@ -317,7 +536,21 @@ async fn segment(state: AppState, token: String, file: String) -> Response {
         SegmentPlan::Sextb { url } => {
             // The referer is decided per fetched URL, not per flavor: the segment
             // host is usually a third one, and a foreign Referer there gets `429`.
-            match fetch_bytes(&state.client, &url, Flavor::referer_for(&url)).await {
+            let mut result = None;
+            for attempt in 0..2u8 {
+                let res = fetch_bytes(&state.client, &url, Flavor::referer_for(&url)).await;
+                let should_retry = attempt == 0
+                    && match &res {
+                        Ok((status, _)) => is_transient_status(*status),
+                        Err(_) => true,
+                    };
+                result = Some(res);
+                if !should_retry {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            match result.expect("sextb fetch loop ran at least once") {
                 Ok((status, buf)) if status.is_success() => {
                     // sextb wraps each segment in a real PNG; ffmpeg-based players
                     // reject the whole stream unless the header comes off first.
@@ -342,112 +575,13 @@ async fn segment(state: AppState, token: String, file: String) -> Response {
                 }
             }
         }
-        SegmentPlan::Missav {
-            primary,
-            alts,
-            had_gaps,
-        } => {
-            match fetch_bytes(&state.client, &primary, Flavor::referer_for(&primary)).await {
-                Ok((status, buf)) if status.is_success() => {
-                    if had_gaps {
-                        reset_gaps(&state, &token).await;
-                    }
-                    info!(
-                        token = %short(&token),
-                        file = %file,
-                        kib = format!("{:.0}", buf.len() as f64 / 1024.0),
-                        skipped = 0,
-                        "SEG 200"
-                    );
-                    ts_response(Body::from(buf))
-                }
-                Ok((status, body))
-                    if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) =>
-                {
-                    let mut bucket_punish =
-                        status == StatusCode::FORBIDDEN && hls::is_bucket_punish(&body);
-                    let mut last_status = status;
-
-                    // Bare `surrit.com` segments evicted from CF edge cache hit
-                    // OSS `BucketPunish` on one height while another height is
-                    // still warm in cache. Walk the other variants in order.
-                    for alt_url in &alts {
-                        match fetch_bytes(&state.client, alt_url, Flavor::referer_for(alt_url))
-                            .await
-                        {
-                            Ok((st, buf)) if st.is_success() => {
-                                if had_gaps {
-                                    reset_gaps(&state, &token).await;
-                                }
-                                info!(
-                                    token = %short(&token),
-                                    file = %file,
-                                    kib = format!("{:.0}", buf.len() as f64 / 1024.0),
-                                    alt = true,
-                                    "SEG 200"
-                                );
-                                return ts_response(Body::from(buf));
-                            }
-                            Ok((st, b)) => {
-                                if st == StatusCode::FORBIDDEN && hls::is_bucket_punish(&b) {
-                                    bucket_punish = true;
-                                }
-                                last_status = st;
-                            }
-                            Err(e) => {
-                                info!(
-                                    token = %short(&token),
-                                    file = %file,
-                                    alt_url = %alt_url,
-                                    "alt segment fetch failed: {e}"
-                                );
-                            }
-                        }
-                    }
-
-                    // If every variant is evicted (`BucketPunish`), bridge up to
-                    // MAX_CONSECUTIVE_GAPS isolated holes with a TS null packet so
-                    // VLC advances to the next cached segment instead of aborting.
-                    if bucket_punish {
-                        let gap = {
-                            let mut store = state.sessions.write().await;
-                            store.get_mut(&token).and_then(|s| {
-                                if s.consecutive_gaps < MAX_CONSECUTIVE_GAPS {
-                                    s.consecutive_gaps += 1;
-                                    Some(s.consecutive_gaps)
-                                } else {
-                                    None
-                                }
-                            })
-                        };
-                        if let Some(gap) = gap {
-                            info!(
-                                token = %short(&token),
-                                file = %file,
-                                gap,
-                                "SEG 200 gap (all variants BucketPunish)"
-                            );
-                            return ts_response(Body::from(hls::TS_NULL_PACKET.as_slice()));
-                        }
-                    }
-
-                    info!(
-                        token = %short(&token),
-                        file = %file,
-                        status = last_status.as_u16(),
-                        "SEG"
-                    );
-                    last_status.into_response()
-                }
-                Ok((status, _)) => {
-                    info!(token = %short(&token), file = %file, status = status.as_u16(), "SEG");
-                    status.into_response()
-                }
-                Err(e) => {
-                    error!(token = %short(&token), file = %file, "ERR segment {e:#}");
-                    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
-                }
-            }
+        SegmentPlan::Missav(plan) => {
+            let client = state.client.clone();
+            fetch_missav_segment(&state, &token, &file, plan, move |url| {
+                let client = client.clone();
+                async move { fetch_bytes(&client, &url, Flavor::referer_for(&url)).await }
+            })
+            .await
         }
     }
 }
@@ -508,6 +642,8 @@ mod tests {
             base: None,
             alt_bases: vec![],
             consecutive_gaps: 0,
+            host_state: Arc::new(SurritHostState::new(false)),
+            seg_ext: ".jpeg".to_string(),
             segments: vec![],
             created_at: Instant::now(),
             expires_at: None,
@@ -673,5 +809,183 @@ mod tests {
             .unwrap();
         assert_eq!(r2_again.status(), StatusCode::OK);
         assert_eq!(r2_again.bytes().await.unwrap().as_ref(), &hls::TS_NULL_PACKET);
+    }
+
+    #[tokio::test]
+    async fn bridges_access_denied_and_preserves_jpg_extension() {
+        const ACCESS_DENIED_XML: &str =
+            "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code></Error>";
+        let upstream = Router::new()
+            .route(
+                "/id/playlist.m3u8",
+                get(|| async {
+                    "#EXTM3U\n\
+                     #EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1280x720\n\
+                     720p/video.m3u8\n"
+                }),
+            )
+            .route(
+                "/id/720p/video.m3u8",
+                get(|| async { "#EXTM3U\n#EXTINF:4.0,\nvideo0.jpg\n#EXTINF:4.0,\nvideo1.jpg\n" }),
+            )
+            .route("/id/720p/video0.jpg", get(|| async { b"ts-jpg-0".as_slice() }))
+            .route(
+                "/id/720p/video1.jpg",
+                get(|| async { (StatusCode::FORBIDDEN, ACCESS_DENIED_XML) }),
+            );
+
+        let up_base = spawn_server(upstream).await;
+        let client = reqwest::Client::new();
+        let state = AppState::new(client.clone(), 1080, 0, "127.0.0.1".into());
+        let token = "abcdef0123456789abcdef0123456789";
+        state
+            .sessions
+            .write()
+            .await
+            .insert(make_session(token, format!("{up_base}/id/playlist.m3u8"), 720));
+
+        let proxy_base = spawn_server(router(state)).await;
+        let pl = client
+            .get(format!("{proxy_base}/s/{token}/HDKA-326.m3u8"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pl.status(), StatusCode::OK);
+        assert!(pl.text().await.unwrap().contains("video0.ts"));
+
+        // Preserves `.jpg` upstream extension.
+        let r0 = client
+            .get(format!("{proxy_base}/s/{token}/video0.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), StatusCode::OK);
+        assert_eq!(r0.bytes().await.unwrap().as_ref(), b"ts-jpg-0");
+
+        // Bridges OSS AccessDenied.
+        let r1 = client
+            .get(format!("{proxy_base}/s/{token}/video1.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.bytes().await.unwrap().as_ref(), &hls::TS_NULL_PACKET);
+    }
+
+    #[tokio::test]
+    async fn c_surrit_429_immediately_retries_bare_and_locks_off() {
+        let client = reqwest::Client::new();
+        let state = AppState::new(client, 1080, 0, "127.0.0.1".into());
+        let token = "fedcba9876543210fedcba9876543210";
+        state
+            .sessions
+            .write()
+            .await
+            .insert(make_session(token, "https://c.surrit.com/id/playlist.m3u8".into(), 720));
+
+        let host_state = Arc::new(SurritHostState::new(true));
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+
+        let seen_c = Arc::clone(&seen);
+        let resp = fetch_missav_segment(
+            &state,
+            token,
+            "video0.ts",
+            MissavPlan {
+                primary: "https://c.surrit.com/id/720p/video0.jpeg".into(),
+                alts: vec![],
+                had_gaps: false,
+                host_state: Arc::clone(&host_state),
+            },
+            move |url| {
+                let seen_c = Arc::clone(&seen_c);
+                async move {
+                    seen_c.lock().await.push(url.clone());
+                    if url.starts_with("https://c.surrit.com/") {
+                        Ok((StatusCode::TOO_MANY_REQUESTS, bytes::Bytes::new()))
+                    } else {
+                        Ok((StatusCode::OK, bytes::Bytes::from_static(b"bare-ok")))
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(host_state.is_c_surrit_blocked());
+        assert_eq!(
+            *seen.lock().await,
+            vec![
+                "https://c.surrit.com/id/720p/video0.jpeg",
+                "https://surrit.com/id/720p/video0.jpeg",
+            ]
+        );
+
+        // Next segment goes directly to bare surrit.com without touching c.surrit.com.
+        seen.lock().await.clear();
+        let seen_c = Arc::clone(&seen);
+        let resp2 = fetch_missav_segment(
+            &state,
+            token,
+            "video1.ts",
+            MissavPlan {
+                primary: "https://c.surrit.com/id/720p/video1.jpeg".into(),
+                alts: vec![],
+                had_gaps: false,
+                host_state: Arc::clone(&host_state),
+            },
+            move |url| {
+                let seen_c = Arc::clone(&seen_c);
+                async move {
+                    seen_c.lock().await.push(url);
+                    Ok((StatusCode::OK, bytes::Bytes::from_static(b"bare-ok-2")))
+                }
+            },
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(
+            *seen.lock().await,
+            vec!["https://surrit.com/id/720p/video1.jpeg"]
+        );
+    }
+
+    #[tokio::test]
+    async fn sextb_retries_once_on_transient_status() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let upstream = Router::new().route(
+            "/seg0",
+            get(move || {
+                let hits_c = Arc::clone(&hits_c);
+                async move {
+                    if hits_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (StatusCode::TOO_MANY_REQUESTS, Vec::new())
+                    } else {
+                        (StatusCode::OK, b"sextb-ok".to_vec())
+                    }
+                }
+            }),
+        );
+
+        let up_base = spawn_server(upstream).await;
+        let client = reqwest::Client::new();
+        let state = AppState::new(client.clone(), 1080, 0, "127.0.0.1".into());
+        let token = "11111111111111111111111111111111";
+        let mut s = make_session(token, "https://cdn.turboviplay.com/m.m3u8".into(), 720);
+        s.flavor = Flavor::Sextb;
+        s.segments = vec![format!("{up_base}/seg0")];
+        state.sessions.write().await.insert(s);
+
+        let proxy_base = spawn_server(router(state)).await;
+        let r = client
+            .get(format!("{proxy_base}/s/{token}/video0.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.bytes().await.unwrap().as_ref(), b"sextb-ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }
