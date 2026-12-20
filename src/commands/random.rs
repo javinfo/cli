@@ -8,7 +8,6 @@ use tracing::info;
 
 use crate::api::{JavinfoClient, MovieResult};
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Parser)]
 pub struct RandomArgs {
     /// Number of random titles to fetch (1..=50).
@@ -20,7 +19,6 @@ pub struct RandomArgs {
     pub json: bool,
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 pub async fn run(args: RandomArgs) -> Result<()> {
     let client = JavinfoClient::from_config()?;
     info!(?args.num, "GET /random");

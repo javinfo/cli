@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalyticsIdolDoc {
@@ -32,7 +31,6 @@ pub struct AnalyticsIdolDoc {
     pub aliases: Vec<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenreCountPair {
@@ -42,7 +40,6 @@ pub struct GenreCountPair {
     pub count: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StudioCountPair {
@@ -52,7 +49,6 @@ pub struct StudioCountPair {
     pub count: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdolStatsResponse {
@@ -88,7 +84,6 @@ pub struct IdolStatsResponse {
     pub as_of: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OhlcCandle {
@@ -106,7 +101,6 @@ pub struct OhlcCandle {
     pub v: f64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdolOhlcResponse {
@@ -132,7 +126,6 @@ pub struct IdolOhlcResponse {
     pub as_of: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CostarEntry {
@@ -142,7 +135,6 @@ pub struct CostarEntry {
     pub shared_titles: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdolCostarsResponse {
@@ -156,7 +148,6 @@ pub struct IdolCostarsResponse {
     pub as_of: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineMonth {
@@ -166,7 +157,6 @@ pub struct TimelineMonth {
     pub releases: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdolTimelineResponse {
@@ -188,7 +178,6 @@ pub struct IdolTimelineResponse {
     pub as_of: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeaderboardEntry {
@@ -208,7 +197,6 @@ pub struct LeaderboardEntry {
     pub score: f64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeaderboardResponse {
@@ -226,7 +214,6 @@ pub struct LeaderboardResponse {
     pub as_of: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketVolumeWeek {
@@ -236,7 +223,6 @@ pub struct MarketVolumeWeek {
     pub releases: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenreMover {
@@ -250,7 +236,6 @@ pub struct GenreMover {
     pub previous: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketGenres {
@@ -260,7 +245,6 @@ pub struct MarketGenres {
     pub losers: Vec<GenreMover>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketResponse {

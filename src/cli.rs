@@ -3,6 +3,17 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
+use crate::commands::{
+    analytics::AnalyticsArgs,
+    discover::DiscoverArgs,
+    idols::{IdolArgs, IdolsArgs},
+    query::QueryArgs,
+    random::RandomArgs,
+    resolve::ResolveArgs,
+    stats::StatsArgs,
+    vision::VisionArgs,
+};
+
 /// javinfo CLI — search, streams, and local tools.
 #[derive(Debug, Parser)]
 #[command(
@@ -62,6 +73,39 @@ pub enum Commands {
     /// and renames; `--write torrent` also drops torrent/magnet files and
     /// pins provider `javdb`.
     Nfo(NfoArgs),
+
+    /// Search titles or browse by filter via `POST /query`.
+    ///
+    /// Supports free-text search, metadata filters, sorting, and pagination.
+    #[command(visible_alias = "search")]
+    Query(QueryArgs),
+
+    /// Fetch random full movie records via `GET /random`.
+    Random(RandomArgs),
+
+    /// Search or filter performers via `POST /idols`.
+    Idols(IdolsArgs),
+
+    /// Look up a performer bio by ID via `GET /idols/{id}`.
+    Idol(IdolArgs),
+
+    /// Discovery endpoints under `/discover/*`.
+    ///
+    /// Trending, underrated, autocomplete, similar titles, duel, calendar,
+    /// tags, studios, series, genres, random picks, for-you, and stats.
+    Discover(DiscoverArgs),
+
+    /// Code resolution, share cards, batch lookups, compare, provenance, and streams.
+    Resolve(ResolveArgs),
+
+    /// Performer analytics, leaderboards, and market trends under `/analytics/*`.
+    Analytics(AnalyticsArgs),
+
+    /// Reverse image/clip identification, frame fetch, and feedback under `/vision/*`.
+    Vision(VisionArgs),
+
+    /// Show unauthenticated index counts (`GET /stats`) or health (`GET /status.json`).
+    Stats(StatsArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -223,7 +267,9 @@ pub struct NfoArgs {
 
     /// Providers for `/movie` (comma-separated). Default `fanza,dmm`.
     ///
-    /// Ignored when `--write torrent` (forced to `javdb`).
+    /// Other valid options include `javdb`, `javbus`, `dti`, `javarch`, `missav`,
+    /// `sextb`, `javdatabase`, and `javlibrary`. Ignored when `--write torrent`
+    /// (forced to `javdb`).
     #[arg(long = "provider", value_name = "LIST", default_value = "fanza,dmm")]
     pub provider: String,
 
@@ -269,7 +315,7 @@ pub struct MovieArgs {
 
     /// Restrict providers (comma-separated), e.g. `missav` or `fanza,missav`.
     ///
-    /// Omitted = API default waterfall (fanza → dmm → missav → …).
+    /// Omitted = API default waterfall (fanza → dmm → javdatabase → sextb → javlibrary → javbus → javdb → missav → dti → javarch).
     #[arg(long = "providers", value_name = "LIST")]
     pub providers: Option<String>,
 
@@ -370,4 +416,111 @@ pub struct OpenArgs {
     /// Default max height when auto-starting the daemon.
     #[arg(long, env = "MAX_HEIGHT", default_value_t = 1080)]
     pub daemon_max_height: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_new_top_level_commands_and_aliases() {
+        let cases: &[&[&str]] = &[
+            &["javinfo", "query", "SSIS"],
+            &["javinfo", "search", "SSIS", "--sort", "rating"],
+            &["javinfo", "random", "--num", "5"],
+            &["javinfo", "idols", "yua"],
+            &["javinfo", "idol", "jd-123"],
+            &["javinfo", "discover", "stats"],
+            &["javinfo", "resolve", "card", "SSIS-001"],
+            &["javinfo", "analytics", "leaderboard"],
+            &["javinfo", "vision", "clip", "sample.mp4"],
+            &["javinfo", "stats"],
+            &["javinfo", "stats", "--health"],
+            &["javinfo", "dl", "EBOD-391"],
+        ];
+        for argv in cases {
+            assert!(Cli::try_parse_from(*argv).is_ok(), "failed to parse {argv:?}");
+        }
+
+        let search = Cli::try_parse_from(["javinfo", "search", "SSIS"]).unwrap();
+        assert!(matches!(search.command, Commands::Query(_)));
+
+        let dl = Cli::try_parse_from(["javinfo", "dl", "EBOD-391"]).unwrap();
+        assert!(matches!(dl.command, Commands::Download(_)));
+    }
+
+    #[test]
+    fn parses_discover_all_subcommands_and_alias() {
+        let cases: &[&[&str]] = &[
+            &["javinfo", "discover", "trending"],
+            &["javinfo", "discover", "underrated"],
+            &["javinfo", "discover", "suggest", "ssis"],
+            &["javinfo", "discover", "suggestion", "ssis"],
+            &["javinfo", "discover", "similar", "SSIS-001"],
+            &["javinfo", "discover", "duel"],
+            &["javinfo", "discover", "calendar"],
+            &["javinfo", "discover", "tags"],
+            &["javinfo", "discover", "studios"],
+            &["javinfo", "discover", "studios", "S1"],
+            &["javinfo", "discover", "series", "MySeries"],
+            &["javinfo", "discover", "genres"],
+            &["javinfo", "discover", "random"],
+            &["javinfo", "discover", "for-you"],
+            &["javinfo", "discover", "stats"],
+        ];
+        for argv in cases {
+            let cli = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            assert!(matches!(cli.command, Commands::Discover(_)));
+        }
+    }
+
+    #[test]
+    fn parses_resolve_all_subcommands_and_alias() {
+        let cases: &[&[&str]] = &[
+            &["javinfo", "resolve", "card", "SSIS-001"],
+            &["javinfo", "resolve", "lookup", "SSIS-001", "-f", "svg"],
+            &["javinfo", "resolve", "batch", "SSIS-001", "EBOD-391"],
+            &["javinfo", "resolve", "compare", "SSIS-001", "EBOD-391"],
+            &["javinfo", "resolve", "provenance", "SSIS-001"],
+            &["javinfo", "resolve", "streams", "SSIS-001"],
+        ];
+        for argv in cases {
+            let cli = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            assert!(matches!(cli.command, Commands::Resolve(_)));
+        }
+    }
+
+    #[test]
+    fn parses_analytics_all_subcommands() {
+        let cases: &[&[&str]] = &[
+            &["javinfo", "analytics", "idol", "stats", "Yua"],
+            &["javinfo", "analytics", "idol", "ohlc", "Yua", "--bucket", "week"],
+            &["javinfo", "analytics", "idol", "costars", "Yua", "--num", "5"],
+            &["javinfo", "analytics", "idol", "timeline", "Yua"],
+            &["javinfo", "analytics", "leaderboard", "--metric", "momentum"],
+            &["javinfo", "analytics", "market", "--weeks", "8", "--movers", "5"],
+        ];
+        for argv in cases {
+            let cli = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            assert!(matches!(cli.command, Commands::Analytics(_)));
+        }
+    }
+
+    #[test]
+    fn parses_vision_all_subcommands() {
+        let cases: &[&[&str]] = &[
+            &["javinfo", "vision", "image", "shot.jpg", "--save-frames", "frames"],
+            &["javinfo", "vision", "clip", "sample.mp4"],
+            &["javinfo", "vision", "frame", "/vision/frame/s/e/SSIS-001/0.webp", "out.webp"],
+            &["javinfo", "vision", "feedback", "req-1", "correct"],
+        ];
+        for argv in cases {
+            let cli = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            assert!(matches!(cli.command, Commands::Vision(_)));
+        }
+    }
 }

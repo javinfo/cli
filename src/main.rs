@@ -34,6 +34,15 @@ async fn dispatch(command: Commands) -> Result<()> {
         Commands::Download(args) => commands::download::run(args).await,
         Commands::Status(args) => commands::status::run(args).await,
         Commands::Nfo(args) => commands::nfo::run(args).await,
+        Commands::Query(args) => commands::query::run(args).await,
+        Commands::Random(args) => commands::random::run(args).await,
+        Commands::Idols(args) => commands::idols::run_list(args).await,
+        Commands::Idol(args) => commands::idols::run_get(args).await,
+        Commands::Discover(args) => commands::discover::run(args).await,
+        Commands::Resolve(args) => commands::resolve::run(args).await,
+        Commands::Analytics(args) => commands::analytics::run(args).await,
+        Commands::Vision(args) => commands::vision::run(args).await,
+        Commands::Stats(args) => commands::stats::run(args).await,
     }
 }
 

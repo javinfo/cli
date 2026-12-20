@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use super::types::ActressRich;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryRequest {
@@ -22,7 +21,6 @@ pub struct QueryRequest {
     pub num: Option<u32>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryFilter {
@@ -54,7 +52,6 @@ pub struct QueryFilter {
     pub availability: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryResponse {
@@ -70,7 +67,6 @@ pub struct QueryResponse {
     pub results: Vec<QueryHit>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryHit {
@@ -88,7 +84,6 @@ pub struct QueryHit {
     pub extra: Option<QueryHitExtra>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryHitExtra {
@@ -151,7 +146,6 @@ pub struct QueryHitExtra {
     pub rating: Option<f64>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdolsRequest {
@@ -167,7 +161,6 @@ pub struct IdolsRequest {
     pub num: Option<u32>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdolFilter {
@@ -197,7 +190,6 @@ pub struct IdolFilter {
     pub height_max: Option<f64>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdolsResponse {
@@ -213,7 +205,6 @@ pub struct IdolsResponse {
     pub results: Vec<IdolTeaser>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdolTeaser {
@@ -231,7 +222,6 @@ pub struct IdolTeaser {
     pub page_url: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdolResponse {
@@ -243,7 +233,6 @@ pub struct IdolResponse {
     pub result: Idol,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Idol {
@@ -297,7 +286,6 @@ pub struct Idol {
     pub ids: IdolIds,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdolIds {

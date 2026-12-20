@@ -8,7 +8,6 @@ use tracing::info;
 
 use crate::api::{JavinfoClient, PublicStatusResponse, StatsResponse};
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Parser)]
 pub struct StatsArgs {
     /// Check index health and reachability (`GET /status.json`) instead of counts (`GET /stats`).
@@ -20,7 +19,6 @@ pub struct StatsArgs {
     pub json: bool,
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 pub async fn run(args: StatsArgs) -> Result<()> {
     let client = JavinfoClient::public_from_config()?;
 

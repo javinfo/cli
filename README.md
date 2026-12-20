@@ -138,11 +138,29 @@ Key resolution order:
 
 Requests send the key as the `x-javinfo-key` header.
 
+## Providers
+
+Default `/movie` and `/query` waterfall order (10 providers):
+
+`fanza` → `dmm` → `javdatabase` → `sextb` → `javlibrary` → `javbus` → `javdb` → `missav` → `dti` → `javarch`
+
+| Provider | Notes |
+|----------|-------|
+| `fanza` / `dmm` | Rich metadata (default for `nfo`) |
+| `javdatabase` | Metadata and performer profiles |
+| `sextb` | Metadata + HLS streams (secondary after `missav`) |
+| `javlibrary` | Ratings and metadata |
+| `javbus` | Metadata + magnets (`downloadLinks`) |
+| `javdb` | Metadata + torrents/magnets (forced by `nfo --write torrent`) |
+| `missav` | Metadata + HLS streams (primary for `serve`/`open`/`download`) + magnets (`downloadLinks`) |
+| `dti` | Uncensored releases |
+| `javarch` | FC2-PPV releases |
+
 ## Commands
 
 ### `movie`
 
-Look up a title via `/movie`. **No provider pin by default** (API waterfall). Optionally restrict with `--providers`.
+Look up a title via `/movie`. **No provider pin by default** (API waterfall: `fanza → dmm → javdatabase → sextb → javlibrary → javbus → javdb → missav → dti → javarch`). Optionally restrict with `--providers`.
 
 ```bash
 javinfo movie EBOD-391
@@ -186,11 +204,116 @@ javinfo dl EBOD-391 --no-cover --no-nfo --json
 ```
 
 - **Built-in downloader** (default): concurrent HTTP/2 segment fetcher with live progress bar, interrupt-safe resume (`.part/` dir is kept on `Ctrl+C`), and a multi-step recovery ladder when a segment fails:
-  1. Re-queues failed segments to the end of the run and retries the primary variant with backoff (`2s`, `5s`, `15s`).
+  1. Re-queues failed segments to the end of the run and retries the primary variant with backoff (`2s`, `5s`, `15s`). Deterministic origin-missing responses (`BucketPunish`, `AccessDenied`, `404`) fast-fail instead of burning 22s in sleep stalls.
   2. Falls back across lazily probed & cached playlists with the same segment count (same variant on sibling `surrit.com`/`c.surrit.com` host first, then other variants on the primary host nearest height preferring higher e.g. `480 -> 720 -> 1080 -> 360`, then other variants on the sibling host). Control with `--segment-fallback=any-variant|same-variant|none`.
   3. Bridges up to a bounded number of remaining gaps (max 3 consecutive, capped total) and reports `retried_segments`, `substituted_segments`, `bridged_segments`, and `failed_segments` in `--json`.
-- **External `aria2c`** (`--aria2c` or `--downloader aria2c`): runs through an ephemeral in-process loopback relay so MissAV Cloudflare/HTTP2, the segment fallback ladder, Sextb PNG stripping, and `--proxy` work identically while letting `aria2c` drive concurrency (`-j`), connections (`--aria2c-connections`), splits (`--aria2c-split`, `--aria2c-min-split-size`), speed caps (`--aria2c-limit`), and extra `--aria2c-arg` flags.
+- **Stream & artwork reliability:**
+  - Adaptive `surrit.com` ↔ `c.surrit.com` host switching: switches to `c.surrit.com` after 4 bare hard `403`s (`BucketPunish` / `AccessDenied`); a single `429` from `c.surrit.com` immediately reverts and locks `c.surrit.com` off for the title/session.
+  - 2-segment canary probe (`N/2` and `N-1`, `Range: bytes=0-65535`) on playlists with `>= 6` segments to skip variants with cached playlists but dead origin segments.
+  - `Origin: https://missav.ws` header is scoped strictly to `surrit.com` / `c.surrit.com` (never sent to unrelated CDNs).
+  - Playlist hardening: rejects fMP4 (`#EXT-X-MAP:`) and encrypted (`#EXT-X-KEY` with `METHOD != NONE`) playlists, breaks height ties by `BANDWIDTH` descending, preserves `.jpg` vs `.jpeg` segment extensions, and retries transient `sextb` segment failures.
+  - Cover artwork fallback chain (`cover-n.` → `cover-t.` → `jacket_thumb_url`) validating `>= 512 B` and image `Content-Type` to reject HTML/JSON error pages and tiny placeholders.
+- **External `aria2c`** (`--aria2c` or `--downloader aria2c`): runs through an ephemeral in-process loopback relay so MissAV Cloudflare/HTTP2, the segment fallback ladder, Sextb PNG stripping, and `--proxy` work identically while letting `aria2c` drive concurrency (`-j`), connections (`--aria2c-connections`), splits (`--aria2c-split`, `--aria2c-min-split-size`), speed caps (`--aria2c-limit`), and extra `--aria2c-arg` flags. Writes `--log=<part_dir>/aria2c.log` and extracts up to 5 unique `ERROR`/`errorCode` lines on failure.
 - Requires `ffmpeg` on `PATH` for lossless remuxing.
+
+### `query` (alias: `search`)
+
+Multi-result search and browse-by-filter via `POST /query`. Pass a free-text query, filter flags, or both.
+
+```bash
+javinfo query "SSIS"
+javinfo search --maker S1 --sort rating --num 20
+javinfo query --actress "Yua" --censored uncensored --runtime-min 90 --json
+javinfo query --release-after 2024-01-01 --release-before 2024-12-31 --providers fanza,missav
+```
+
+Supports `--genre`, `--actress`, `--maker`, `--series`, `--director`, `--label`, `--actor`, `--censored` (`censored|uncensored`), `--runtime-min`, `--runtime-max`, `--release-after`, `--release-before`, `--sort` (`relevance|release|update|rating|views`), `--page`, `--num`, `--providers`, and `--json`.
+
+### `random`
+
+Fetch random full movie records via `GET /random`.
+
+```bash
+javinfo random
+javinfo random --num 5 --json   # 1..=50
+```
+
+### `idols` / `idol`
+
+Search/filter performers via `POST /idols` and fetch a performer bio via `GET /idols/{id}`.
+
+```bash
+javinfo idols "yua"
+javinfo idols --cup F --height-min 160 --source javdatabase --sort debut --page 1 --num 20
+javinfo idol <id> --json
+```
+
+`idols` supports `--source` (`javdatabase|dmm`), `--tag`, `--cup`, `--blood`, `--sign`, `--birthplace`, `--hair-color`, `--hair-length`, `--age-min`, `--age-max`, `--height-min`, `--height-max`, `--sort` (`relevance|name|age|debut|height`), `--page`, `--num`, and `--json`.
+
+### `discover`
+
+Discovery endpoints under `/discover/*` (global `--json` flag).
+
+| Subcommand | Alias | Endpoint |
+|------------|-------|----------|
+| `trending [--range] [--num] [--genre]` | — | `GET /discover/trending` |
+| `underrated [--min-age-days] [--num]` | — | `GET /discover/underrated` |
+| `suggest <q> [--num]` | `suggestion` | `GET /discover/suggestion` |
+| `similar <q> [--num]` | — | `GET /discover/similar` |
+| `duel [--seed] [--genre] [--performer]` | — | `GET /discover/duel` |
+| `calendar [--from] [--to]` | — | `GET /discover/calendar` |
+| `tags [--range] [--num]` | — | `GET /discover/tags` |
+| `studios [q] [--range] [--num] [--page]` | — | `GET /discover/studios` |
+| `series <q> [--num] [--page]` | — | `GET /discover/series` |
+| `genres [--num]` | — | `GET /discover/genres` |
+| `random [--genre] [--performer] [--studio] [--censored] [--num]` | — | `GET /discover/random` |
+| `for-you [--num] [--lookback]` | — | `GET /discover/for-you` |
+| `stats` | — | `GET /discover/stats` |
+
+### `resolve`
+
+Code resolution, share cards, batch lookups, comparisons, provenance, and streams under `/resolve/*` (global `--json` flag).
+
+| Subcommand | Alias | Endpoint |
+|------------|-------|----------|
+| `card <q> [-f png\|jpg\|svg] [-o PATH]` | `lookup` | `GET /resolve` |
+| `batch [codes...] [-f PATH\|-]` | — | `POST /resolve/batch` (max 100 codes) |
+| `compare <a> <b>` | — | `GET /resolve/compare` |
+| `provenance <q>` | — | `GET /resolve/provenance` |
+| `streams <q>` | — | `GET /resolve/streams` |
+
+### `analytics`
+
+Performer analytics, leaderboards, and market trends under `/analytics/*` (global `--json` flag).
+
+| Subcommand | Endpoint |
+|------------|----------|
+| `idol stats <q>` | `GET /analytics/idols/stats` |
+| `idol ohlc <q> [--bucket day\|week\|month] [--limit]` | `GET /analytics/idols/ohlc` |
+| `idol costars <q> [--num]` | `GET /analytics/idols/costars` |
+| `idol timeline <q>` | `GET /analytics/idols/timeline` |
+| `leaderboard [--range] [--metric releases\|rating\|momentum] [--num]` | `GET /analytics/leaderboard` |
+| `market [--weeks] [--movers]` | `GET /analytics/market` |
+
+### `vision`
+
+Reverse image/clip identification, signed frame downloads, and feedback under `/vision/*` (global `--json` flag).
+
+| Subcommand | Endpoint |
+|------------|----------|
+| `image <file> [--save-frames DIR]` | `POST /vision/image` (≤ 15 MiB) |
+| `clip <file>` | `POST /vision/clip` (≤ 50 MiB) |
+| `frame <url> <out>` | `GET /vision/frame/...` (unauthenticated) |
+| `feedback <request_id> <correct\|wrong> [--mode image\|clip] [--predicted] [--expected] [--note]` | `POST /vision/feedback` |
+
+### `stats`
+
+Unauthenticated index document counts (`GET /stats`) or reachability/health (`GET /status.json`).
+
+```bash
+javinfo stats
+javinfo stats --health --json
+```
 
 ### `nfo`
 
@@ -265,7 +388,7 @@ poster https://…
 with   vlc (/usr/bin/vlc)
 ```
 
-`--with` uses paths from `[players]` in config (filled by `login`); falls back to `PATH` if the entry is missing/stale. You can also pass an absolute binary path. The playlist path ends with `{code}.m3u8` so players show the DVD code as the media title. Sessions do not expire by default; pass `--ttl <hours>` to override. Codes are no longer accepted as auth — only tokens issued by `open`.
+`--with` uses paths from `[players]` in config (filled by `login`); falls back to `PATH` if the entry is missing/stale. You can also pass an absolute binary path. When launching `mpv`, the CLI passes cache and reconnect flags (`--cache=yes`, `--cache-on-disk=yes`, `--demuxer-lavf-o=hls_playlist_type=vod,extension_picky=0,reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5`). The playlist path ends with `{code}.m3u8` so players show the DVD code as the media title. Sessions do not expire by default; pass `--ttl <hours>` to override. Codes are no longer accepted as auth — only tokens issued by `open`.
 
 | Flag | Env | Default |
 |------|-----|---------|
@@ -289,8 +412,10 @@ src/
   cli.rs            # clap root + subcommands
   config.rs         # ~/.config/javinfo
   players.rs        # detect/launch vlc, mpv, …
-  api/              # api.javinfo.dev client
-  commands/         # login, movie, open, serve, status
+  api/              # api.javinfo.dev client + typed schemas
+  commands/         # analytics, discover, download, idols, login, movie, nfo, open, query, random, resolve, serve, stats, status, vision
+  download/         # HLS downloader (builtin + aria2c relay + ffmpeg mux)
+  nfo/              # library NFO + artwork
   serve/            # HLS proxy domain logic
   util/             # shared helpers
 ```

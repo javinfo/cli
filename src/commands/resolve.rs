@@ -17,7 +17,6 @@ use crate::nfo::art::write_atomic;
 
 const MAX_BATCH_CODES: usize = 100;
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Args)]
 pub struct ResolveArgs {
     /// Output raw JSON response.
@@ -28,7 +27,6 @@ pub struct ResolveArgs {
     pub command: ResolveCommand,
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Subcommand)]
 pub enum ResolveCommand {
     /// Resolve a code and optionally save its rendered share card (`GET /resolve`).
@@ -77,7 +75,6 @@ pub enum ResolveCommand {
     },
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CardFormat {
     Png,
@@ -95,7 +92,6 @@ impl CardFormat {
     }
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 pub async fn run(args: ResolveArgs) -> Result<()> {
     let client = JavinfoClient::from_config()?;
 

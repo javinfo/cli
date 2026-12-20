@@ -15,7 +15,6 @@ use crate::api::{
 use crate::download::sanitize_code;
 use crate::nfo::art::write_atomic;
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Args)]
 pub struct VisionArgs {
     /// Output raw JSON response.
@@ -26,7 +25,6 @@ pub struct VisionArgs {
     pub command: VisionCommand,
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Subcommand)]
 pub enum VisionCommand {
     /// Identify a title from a still image (`POST /vision/image`).
@@ -81,7 +79,6 @@ pub enum VisionCommand {
     },
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum VisionVerdict {
     Correct,
@@ -97,7 +94,6 @@ impl VisionVerdict {
     }
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum VisionMode {
     Image,
@@ -137,7 +133,6 @@ struct VisionFrameJson {
     timestamp_s: Option<f64>,
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 pub async fn run(args: VisionArgs) -> Result<()> {
     match args.command {
         VisionCommand::Image { file, save_frames } => {

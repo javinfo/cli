@@ -11,9 +11,8 @@ mod types_resolve;
 mod types_vision;
 
 pub use client::{JavinfoClient, DEFAULT_BASE_URL};
-#[allow(unused_imports)] // public surface for future commands
 pub use error::ApiError;
-#[allow(unused_imports)]
+#[allow(unused_imports)] // re-export surface (some types used only by tests/future callers)
 pub use types::{
     ActressRich, ApiErrorBody, DownloadLink, MovieExtra, MovieResponse, MovieResult,
     ProfileResponse, Streams, TorrentLink, ALL_PROVIDERS,

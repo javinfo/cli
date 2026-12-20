@@ -8,7 +8,6 @@ use tracing::info;
 
 use crate::api::{IdolFilter, IdolResponse, IdolsRequest, IdolsResponse, JavinfoClient};
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum IdolSourceArg {
     Javdatabase,
@@ -16,7 +15,6 @@ pub enum IdolSourceArg {
 }
 
 impl IdolSourceArg {
-    #[allow(dead_code)] // Wired in Wave 3
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Javdatabase => "javdatabase",
@@ -25,7 +23,6 @@ impl IdolSourceArg {
     }
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum IdolSortArg {
     Relevance,
@@ -36,7 +33,6 @@ pub enum IdolSortArg {
 }
 
 impl IdolSortArg {
-    #[allow(dead_code)] // Wired in Wave 3
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Relevance => "relevance",
@@ -48,7 +44,6 @@ impl IdolSortArg {
     }
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Parser)]
 pub struct IdolsArgs {
     /// Performer name query (optional if at least one filter flag is set).
@@ -119,7 +114,6 @@ pub struct IdolsArgs {
     pub json: bool,
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Parser)]
 pub struct IdolArgs {
     /// Performer ID (from `javinfo idols`).
@@ -130,7 +124,6 @@ pub struct IdolArgs {
     pub json: bool,
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 pub async fn run_list(args: IdolsArgs) -> Result<()> {
     let req = build_request(&args)?;
     let client = JavinfoClient::from_config()?;
@@ -147,7 +140,6 @@ pub async fn run_list(args: IdolsArgs) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 pub async fn run_get(args: IdolArgs) -> Result<()> {
     let id = args.id.trim();
     if id.is_empty() {

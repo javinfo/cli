@@ -8,7 +8,6 @@ use tracing::info;
 
 use crate::api::{JavinfoClient, QueryFilter, QueryRequest, QueryResponse};
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CensoredArg {
     Censored,
@@ -16,7 +15,6 @@ pub enum CensoredArg {
 }
 
 impl CensoredArg {
-    #[allow(dead_code)] // Wired in Wave 3
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Censored => "censored",
@@ -25,7 +23,6 @@ impl CensoredArg {
     }
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum QuerySortArg {
     Relevance,
@@ -36,7 +33,6 @@ pub enum QuerySortArg {
 }
 
 impl QuerySortArg {
-    #[allow(dead_code)] // Wired in Wave 3
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Relevance => "relevance",
@@ -48,7 +44,6 @@ impl QuerySortArg {
     }
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Parser)]
 pub struct QueryArgs {
     /// Free-text search query (optional if at least one filter flag is set).
@@ -123,7 +118,6 @@ pub struct QueryArgs {
     pub json: bool,
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 pub async fn run(args: QueryArgs) -> Result<()> {
     let req = build_request(&args)?;
     let client = JavinfoClient::from_config()?;

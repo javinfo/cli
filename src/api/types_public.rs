@@ -5,10 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 /// Per-provider document counts from `GET /stats`.
-#[allow(dead_code)]
 pub type StatsResponse = BTreeMap<String, u64>;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceHealth {
@@ -18,7 +16,6 @@ pub struct SourceHealth {
     pub documents: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicStatusResponse {

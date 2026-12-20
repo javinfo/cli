@@ -2,7 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisionMovie {
@@ -26,7 +25,6 @@ pub struct VisionMovie {
     pub rating: Option<f64>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisionMatchedFrame {
@@ -38,7 +36,6 @@ pub struct VisionMatchedFrame {
     pub thumb_url: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisionImageCandidate {
@@ -50,7 +47,6 @@ pub struct VisionImageCandidate {
     pub matched_frames: Vec<VisionMatchedFrame>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisionImageResponse {
@@ -68,7 +64,6 @@ pub struct VisionImageResponse {
     pub matched_frames: Vec<VisionMatchedFrame>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisionClipCandidate {
@@ -78,7 +73,6 @@ pub struct VisionClipCandidate {
     pub score: f64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisionClipResponse {
@@ -95,7 +89,6 @@ pub struct VisionClipResponse {
 }
 
 /// Response headers surfaced by `/vision/image` and `/vision/clip`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisionCallMeta {
@@ -113,7 +106,6 @@ pub struct VisionCallMeta {
     pub promo_reset: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisionFeedbackRequest {
@@ -129,7 +121,6 @@ pub struct VisionFeedbackRequest {
     pub note: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisionFeedbackResponse {

@@ -69,7 +69,6 @@ impl JavinfoClient {
     }
 
     /// Unauthenticated client for public endpoints (`/stats`, `/status.json`, `/health`, `/vision/frame/...`).
-    #[allow(dead_code)]
     pub fn public_only(base_url: impl Into<String>) -> Result<Self, ApiError> {
         Self::new_with_proxy(base_url, "", None)
     }
@@ -124,7 +123,6 @@ impl JavinfoClient {
     }
 
     /// Build an unauthenticated client using `base_url` from config without requiring an API key.
-    #[allow(dead_code)]
     pub fn public_from_config() -> color_eyre::Result<Self> {
         let cfg = Config::load()?;
         Ok(Self::public_only(cfg.base_url())?)
@@ -190,13 +188,11 @@ impl JavinfoClient {
     // ── Catalog ──────────────────────────────────────────────────────
 
     /// `POST /query` — multi-result search and browse-by-filter.
-    #[allow(dead_code)]
     pub async fn query(&self, req: &QueryRequest) -> Result<QueryResponse, ApiError> {
         self.post_authed("/query", req).await
     }
 
     /// `GET /random` — random full DMM/FANZA movie results (bare JSON array).
-    #[allow(dead_code)]
     pub async fn random(&self, num: Option<u32>) -> Result<Vec<MovieResult>, ApiError> {
         let mut params = Vec::new();
         push_opt_u32(&mut params, "num", num);
@@ -204,13 +200,11 @@ impl JavinfoClient {
     }
 
     /// `POST /idols` — search and filter the merged performer index.
-    #[allow(dead_code)]
     pub async fn idols(&self, req: &IdolsRequest) -> Result<IdolsResponse, ApiError> {
         self.post_authed("/idols", req).await
     }
 
     /// `GET /idols/{id}` — single performer record.
-    #[allow(dead_code)]
     pub async fn idol(&self, id: &str) -> Result<IdolResponse, ApiError> {
         let path = format!("/idols/{}", encode_path_segment(id));
         self.get_authed(&path, &[]).await
@@ -219,7 +213,6 @@ impl JavinfoClient {
     // ── Discover ─────────────────────────────────────────────────────
 
     /// `GET /discover/trending`
-    #[allow(dead_code)]
     pub async fn discover_trending(
         &self,
         range: Option<u32>,
@@ -234,7 +227,6 @@ impl JavinfoClient {
     }
 
     /// `GET /discover/underrated`
-    #[allow(dead_code)]
     pub async fn discover_underrated(
         &self,
         min_age_days: Option<u32>,
@@ -247,7 +239,6 @@ impl JavinfoClient {
     }
 
     /// `GET /discover/suggestion` (canonical route; `/discover/suggest` is an alias in core).
-    #[allow(dead_code)]
     pub async fn discover_suggest(
         &self,
         q: &str,
@@ -259,7 +250,6 @@ impl JavinfoClient {
     }
 
     /// `GET /discover/similar`
-    #[allow(dead_code)]
     pub async fn discover_similar(
         &self,
         q: &str,
@@ -271,7 +261,6 @@ impl JavinfoClient {
     }
 
     /// `GET /discover/duel`
-    #[allow(dead_code)]
     pub async fn discover_duel(
         &self,
         seed: Option<&str>,
@@ -286,7 +275,6 @@ impl JavinfoClient {
     }
 
     /// `GET /discover/calendar`
-    #[allow(dead_code)]
     pub async fn discover_calendar(
         &self,
         from: Option<&str>,
@@ -299,7 +287,6 @@ impl JavinfoClient {
     }
 
     /// `GET /discover/tags`
-    #[allow(dead_code)]
     pub async fn discover_tags(
         &self,
         range: Option<u32>,
@@ -312,7 +299,6 @@ impl JavinfoClient {
     }
 
     /// `GET /discover/studios` — directory when `q` is omitted, studio catalogue when set.
-    #[allow(dead_code)]
     pub async fn discover_studios(
         &self,
         q: Option<&str>,
@@ -329,7 +315,6 @@ impl JavinfoClient {
     }
 
     /// `GET /discover/series`
-    #[allow(dead_code)]
     pub async fn discover_series(
         &self,
         q: &str,
@@ -343,7 +328,6 @@ impl JavinfoClient {
     }
 
     /// `GET /discover/genres`
-    #[allow(dead_code)]
     pub async fn discover_genres(&self, num: Option<u32>) -> Result<GenresResponse, ApiError> {
         let mut params = Vec::new();
         push_opt_u32(&mut params, "num", num);
@@ -351,7 +335,6 @@ impl JavinfoClient {
     }
 
     /// `GET /discover/random`
-    #[allow(dead_code)]
     pub async fn discover_random(
         &self,
         genre: Option<&str>,
@@ -370,7 +353,6 @@ impl JavinfoClient {
     }
 
     /// `GET /discover/for-you`
-    #[allow(dead_code)]
     pub async fn discover_for_you(
         &self,
         num: Option<u32>,
@@ -383,7 +365,6 @@ impl JavinfoClient {
     }
 
     /// `GET /discover/stats`
-    #[allow(dead_code)]
     pub async fn discover_stats(&self) -> Result<DiscoverStatsResponse, ApiError> {
         self.get_authed("/discover/stats", &[]).await
     }
@@ -391,14 +372,12 @@ impl JavinfoClient {
     // ── Analytics ────────────────────────────────────────────────────
 
     /// `GET /analytics/idols/stats`
-    #[allow(dead_code)]
     pub async fn analytics_idol_stats(&self, q: &str) -> Result<IdolStatsResponse, ApiError> {
         let params = vec![("q", q.to_string())];
         self.get_authed("/analytics/idols/stats", &params).await
     }
 
     /// `GET /analytics/idols/ohlc`
-    #[allow(dead_code)]
     pub async fn analytics_idol_ohlc(
         &self,
         q: &str,
@@ -412,7 +391,6 @@ impl JavinfoClient {
     }
 
     /// `GET /analytics/idols/costars`
-    #[allow(dead_code)]
     pub async fn analytics_idol_costars(
         &self,
         q: &str,
@@ -424,7 +402,6 @@ impl JavinfoClient {
     }
 
     /// `GET /analytics/idols/timeline`
-    #[allow(dead_code)]
     pub async fn analytics_idol_timeline(
         &self,
         q: &str,
@@ -434,7 +411,6 @@ impl JavinfoClient {
     }
 
     /// `GET /analytics/leaderboard`
-    #[allow(dead_code)]
     pub async fn analytics_leaderboard(
         &self,
         range: Option<u32>,
@@ -449,7 +425,6 @@ impl JavinfoClient {
     }
 
     /// `GET /analytics/market`
-    #[allow(dead_code)]
     pub async fn analytics_market(
         &self,
         weeks: Option<u32>,
@@ -464,7 +439,6 @@ impl JavinfoClient {
     // ── Resolve ──────────────────────────────────────────────────────
 
     /// `GET /resolve`
-    #[allow(dead_code)]
     pub async fn resolve(
         &self,
         q: &str,
@@ -476,7 +450,6 @@ impl JavinfoClient {
     }
 
     /// `POST /resolve/batch`
-    #[allow(dead_code)]
     pub async fn resolve_batch(
         &self,
         codes: &[String],
@@ -491,7 +464,6 @@ impl JavinfoClient {
     }
 
     /// `GET /resolve/compare`
-    #[allow(dead_code)]
     pub async fn resolve_compare(
         &self,
         a: &str,
@@ -502,7 +474,6 @@ impl JavinfoClient {
     }
 
     /// `GET /resolve/provenance`
-    #[allow(dead_code)]
     pub async fn resolve_provenance(
         &self,
         q: &str,
@@ -512,7 +483,6 @@ impl JavinfoClient {
     }
 
     /// `GET /resolve/streams`
-    #[allow(dead_code)]
     pub async fn resolve_streams(&self, q: &str) -> Result<ResolveStreamsResponse, ApiError> {
         let params = vec![("q", q.to_string())];
         self.get_authed("/resolve/streams", &params).await
@@ -521,7 +491,6 @@ impl JavinfoClient {
     // ── Vision ───────────────────────────────────────────────────────
 
     /// `POST /vision/image` — multipart upload (`file` field, <= 15 MiB, 120s timeout).
-    #[allow(dead_code)]
     pub async fn vision_image(
         &self,
         file_path: &Path,
@@ -537,7 +506,6 @@ impl JavinfoClient {
     }
 
     /// `POST /vision/clip` — multipart upload (`file` field, <= 50 MiB, 180s timeout).
-    #[allow(dead_code)]
     pub async fn vision_clip(
         &self,
         file_path: &Path,
@@ -553,7 +521,6 @@ impl JavinfoClient {
     }
 
     /// `GET /vision/frame/{sig}/{exp}/{code}/{file}` — unauthenticated frame thumbnail fetch.
-    #[allow(dead_code)]
     pub async fn vision_frame(
         &self,
         thumb_url_or_path: &str,
@@ -578,7 +545,6 @@ impl JavinfoClient {
     }
 
     /// `POST /vision/feedback`
-    #[allow(dead_code)]
     pub async fn vision_feedback(
         &self,
         req: &VisionFeedbackRequest,
@@ -671,13 +637,11 @@ impl JavinfoClient {
     // ── Public (unauthenticated) ─────────────────────────────────────
 
     /// `GET /stats` — unauthenticated per-provider document counts.
-    #[allow(dead_code)]
     pub async fn stats(&self) -> Result<StatsResponse, ApiError> {
         self.get_public("/stats").await
     }
 
     /// `GET /status.json` — unauthenticated index reachability and counts.
-    #[allow(dead_code)]
     pub async fn public_status(&self) -> Result<PublicStatusResponse, ApiError> {
         self.get_public("/status.json").await
     }

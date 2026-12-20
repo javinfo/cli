@@ -7,7 +7,6 @@ use serde_json::Value;
 
 use super::types::Streams;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveCore {
@@ -29,7 +28,6 @@ pub struct ResolveCore {
     pub link: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveCard {
@@ -41,7 +39,6 @@ pub struct ResolveCard {
     pub data_uri: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveResponse {
@@ -51,14 +48,12 @@ pub struct ResolveResponse {
     pub card: Option<ResolveCard>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveBatchRequest {
     pub codes: Vec<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveBatchItem {
@@ -70,7 +65,6 @@ pub struct ResolveBatchItem {
     pub found: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveBatchResponse {
@@ -82,7 +76,6 @@ pub struct ResolveBatchResponse {
     pub results: Vec<ResolveBatchItem>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveShared {
@@ -94,7 +87,6 @@ pub struct ResolveShared {
     pub maker: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveCompareResponse {
@@ -108,7 +100,6 @@ pub struct ResolveCompareResponse {
     pub similarity: f64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProvenanceCandidate {
@@ -118,7 +109,6 @@ pub struct ProvenanceCandidate {
     pub value: Value,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProvenanceField {
@@ -132,7 +122,6 @@ pub struct ProvenanceField {
     pub candidates: Vec<ProvenanceCandidate>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveProvenanceResponse {
@@ -148,7 +137,6 @@ pub struct ResolveProvenanceResponse {
     pub data: BTreeMap<String, Value>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveAvailability {
@@ -170,7 +158,6 @@ pub struct ResolveAvailability {
     pub score: f64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveStreamsResponse {

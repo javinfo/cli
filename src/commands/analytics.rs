@@ -11,7 +11,6 @@ use crate::api::{
     LeaderboardResponse, MarketResponse,
 };
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Args)]
 pub struct AnalyticsArgs {
     /// Output raw JSON response.
@@ -22,7 +21,6 @@ pub struct AnalyticsArgs {
     pub command: AnalyticsCommand,
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Subcommand)]
 pub enum AnalyticsCommand {
     /// Performer-level analytics endpoints.
@@ -55,14 +53,12 @@ pub enum AnalyticsCommand {
     },
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Args)]
 pub struct AnalyticsIdolArgs {
     #[command(subcommand)]
     pub command: AnalyticsIdolCommand,
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Subcommand)]
 pub enum AnalyticsIdolCommand {
     /// Aggregate career stats for a performer (`GET /analytics/idols/stats`).
@@ -102,7 +98,6 @@ pub enum AnalyticsIdolCommand {
     },
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OhlcBucket {
     Day,
@@ -120,7 +115,6 @@ impl OhlcBucket {
     }
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum LeaderboardMetric {
     Releases,
@@ -138,7 +132,6 @@ impl LeaderboardMetric {
     }
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 pub async fn run(args: AnalyticsArgs) -> Result<()> {
     let client = JavinfoClient::from_config()?;
 

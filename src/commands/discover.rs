@@ -12,7 +12,6 @@ use crate::api::{
     StudiosResponse, SuggestResponse, TagsResponse,
 };
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Parser)]
 pub struct DiscoverArgs {
     /// Print full JSON response instead of human text.
@@ -23,7 +22,6 @@ pub struct DiscoverArgs {
     pub command: DiscoverCommand,
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 #[derive(Debug, Subcommand)]
 pub enum DiscoverCommand {
     /// Trending releases (`GET /discover/trending`).
@@ -137,7 +135,6 @@ pub enum DiscoverCommand {
     Stats,
 }
 
-#[allow(dead_code)] // Wired in Wave 3
 pub async fn run(args: DiscoverArgs) -> Result<()> {
     let client = JavinfoClient::from_config()?;
     let as_json = args.json;

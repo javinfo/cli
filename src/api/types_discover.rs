@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MovieCard {
@@ -38,7 +37,6 @@ pub struct MovieCard {
     pub url: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveryMeta {
@@ -50,7 +48,6 @@ pub struct DiscoveryMeta {
     pub latency_ms: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveryList {
@@ -64,7 +61,6 @@ pub struct DiscoveryList {
     pub meta: DiscoveryMeta,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SuggestItem {
@@ -78,7 +74,6 @@ pub struct SuggestItem {
     pub extra: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SuggestResponse {
@@ -90,7 +85,6 @@ pub struct SuggestResponse {
     pub results: Vec<SuggestItem>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SimilarScore {
@@ -100,7 +94,6 @@ pub struct SimilarScore {
     pub score: f64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SimilarResponse {
@@ -118,7 +111,6 @@ pub struct SimilarResponse {
     pub meta: DiscoveryMeta,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DuelResponse {
@@ -130,7 +122,6 @@ pub struct DuelResponse {
     pub b: Option<MovieCard>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarDay {
@@ -142,7 +133,6 @@ pub struct CalendarDay {
     pub releases: Vec<MovieCard>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarResponse {
@@ -162,7 +152,6 @@ pub struct CalendarResponse {
     pub meta: DiscoveryMeta,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TagCount {
@@ -172,7 +161,6 @@ pub struct TagCount {
     pub count: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TagsResponse {
@@ -186,7 +174,6 @@ pub struct TagsResponse {
     pub meta: DiscoveryMeta,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StudioCount {
@@ -196,7 +183,6 @@ pub struct StudioCount {
     pub count: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum StudiosResponse {
@@ -226,7 +212,6 @@ pub enum StudiosResponse {
     },
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeriesResponse {
@@ -244,7 +229,6 @@ pub struct SeriesResponse {
     pub meta: DiscoveryMeta,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenreCount {
@@ -254,7 +238,6 @@ pub struct GenreCount {
     pub count: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenresResponse {
@@ -268,7 +251,6 @@ pub struct GenresResponse {
     pub meta: DiscoveryMeta,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoverRandomResponse {
@@ -278,7 +260,6 @@ pub struct DiscoverRandomResponse {
     pub results: Vec<MovieCard>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForYouBasis {
@@ -290,7 +271,6 @@ pub struct ForYouBasis {
     pub fallback: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForYouResponse {
@@ -306,7 +286,6 @@ pub struct ForYouResponse {
     pub meta: DiscoveryMeta,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoverStatsResponse {
