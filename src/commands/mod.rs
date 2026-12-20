@@ -1,7 +1,12 @@
+pub mod discover;
 pub mod download;
+pub mod idols;
 pub mod login;
 pub mod movie;
 pub mod nfo;
 pub mod open;
+pub mod query;
+pub mod random;
 pub mod serve;
+pub mod stats;
 pub mod status;
