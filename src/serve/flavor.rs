@@ -6,18 +6,51 @@
 //!
 //! * **missav** — segments are `videoN.jpeg` under one CDN directory. The bytes
 //!   are already clean TS, so relabelling the name is the entire fix.
-//! * **sextb** — the master and its variants live on the turboviplay /
-//!   turbosplayer hosts, but the segments are absolute, signed
-//!   `lh3.googleusercontent.com/d/<id>=d` URLs, so there is no directory to
-//!   append a name to. Every body is a real PNG with the TS payload behind it
-//!   (the sync starts at 941 bytes). Needs a URL table *and* a byte strip.
+//! * **sextb** — served via F4Stream (`f4scdn.com` / `f4splay.vip` / `f4s.top`,
+//!   whose relative `seg_NNNNN.png` segments carry clean MPEG-TS and require
+//!   `Origin`/`Referer: https://f4splay.vip`) or legacy Turbo hosts whose
+//!   segments were absolute PNG-disguised URLs. Needs a URL table *and* a
+//!   byte-strip check (`fake_header_len`, O(1) no-op on clean TS).
 //!
 //! `Missav` is the fallback for anything unrecognised, so every link that works
 //! today keeps its exact current path through the proxy.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::util::http::{self, RequestHeaders};
+
 const DEFAULT_SWITCH_AFTER_403: u32 = 4;
+
+pub(crate) fn host_is_or_sub(host: &str, domain: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == domain
+        || lower.strip_suffix(domain).is_some_and(|prefix| {
+            prefix.len() > 1
+                && prefix.ends_with('.')
+                && !prefix.starts_with('.')
+                && !prefix.contains("..")
+        })
+}
+
+fn is_f4stream_media_host(host: &str) -> bool {
+    host_is_or_sub(host, "f4splay.vip") || host_is_or_sub(host, "f4s.top")
+}
+
+fn is_f4stream_host_str(host: &str) -> bool {
+    is_f4stream_media_host(host) || host_is_or_sub(host, "f4scdn.com")
+}
+
+#[cfg(test)]
+pub fn is_f4stream_host(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(is_f4stream_host_str))
+        .unwrap_or(false)
+}
+
+fn is_legacy_turbo_host(host: &str) -> bool {
+    host_is_or_sub(host, "turboviplay.com") || host_is_or_sub(host, "turbosplayer.com")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Flavor {
@@ -27,37 +60,59 @@ pub enum Flavor {
 }
 
 impl Flavor {
-    /// Detection keys on the hosts that serve a playlist. `turboplays.click` is
-    /// deliberately not one of them: that URL is the embed *page*, and a master
-    /// pointing at it carries HTML rather than an m3u8.
+    /// Detection keys on the hosts that serve a playlist or F4Stream embed/CDN.
+    /// `turboplays.click` is deliberately not one of them: that URL is the
+    /// legacy embed *page*, and a master pointing at it carries HTML rather
+    /// than an m3u8.
     pub fn detect(master_url: &str) -> Self {
-        if master_url.contains("turboviplay.com") || master_url.contains("turbosplayer.com") {
+        let Some(host) = reqwest::Url::parse(master_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+        else {
+            return Self::Missav;
+        };
+        if is_f4stream_host_str(&host) || is_legacy_turbo_host(&host) {
             Self::Sextb
         } else {
             Self::Missav
         }
     }
 
-    /// Upstream CDNs reject a fetch that carries the wrong origin, and the
-    /// disguise does not say which host a URL lives on — one session reaches the
-    /// master, the variants and the segments on three different hosts. So the
-    /// referer follows the URL: missav's CDN wants its own origin, and everything
-    /// else is fetched with none, which is the request that returns the body
-    /// rather than a `429`.
-    pub fn referer_for(url: &str) -> Option<&'static str> {
-        let is_surrit = reqwest::Url::parse(url)
+    pub fn is_f4scdn_host(url: &str) -> bool {
+        reqwest::Url::parse(url)
             .ok()
-            .and_then(|u| {
-                u.host_str().map(|h| {
-                    h.eq_ignore_ascii_case("surrit.com")
-                        || h.eq_ignore_ascii_case("c.surrit.com")
-                })
-            })
-            .unwrap_or(false);
-        if is_surrit {
-            Some(crate::util::http::REFERER)
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .and_then(|u| u.host_str().map(|h| host_is_or_sub(h, "f4scdn.com")))
+            .unwrap_or(false)
+    }
+
+    pub fn is_f4stream_media_url(url: &str) -> bool {
+        reqwest::Url::parse(url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .and_then(|u| u.host_str().map(is_f4stream_media_host))
+            .unwrap_or(false)
+    }
+
+    /// Upstream CDNs reject a fetch that carries the wrong origin, and one
+    /// session reaches the master, the variants and the segments on different
+    /// hosts. So `Referer`/`Origin` follow the URL host: MissAV and F4Stream
+    /// media hosts get their own origins, and everything else is fetched with
+    /// neither header.
+    pub fn headers_for(url: &str) -> RequestHeaders<'static> {
+        let Some(host) = reqwest::Url::parse(url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .and_then(|u| u.host_str().map(str::to_string))
+        else {
+            return RequestHeaders::none();
+        };
+        if host.eq_ignore_ascii_case("surrit.com") || host.eq_ignore_ascii_case("c.surrit.com") {
+            RequestHeaders::with_origin(http::REFERER, http::ORIGIN)
+        } else if is_f4stream_media_host(&host) {
+            RequestHeaders::with_origin(http::F4STREAM_REFERER, http::F4STREAM_ORIGIN)
         } else {
-            None
+            RequestHeaders::none()
         }
     }
 
@@ -207,7 +262,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_sextb_from_either_turbo_host() {
+    fn detects_sextb_from_turbo_and_f4stream_hosts() {
         assert_eq!(
             Flavor::detect("https://cdn3.turboviplay.com/data/1ylxxx4yrz1k/1ylxxx4yrz1k.m3u8"),
             Flavor::Sextb
@@ -216,6 +271,29 @@ mod tests {
             Flavor::detect("https://g278.turbosplayer.com/file/d5a3c45a/master.m3u8"),
             Flavor::Sextb
         );
+        assert_eq!(
+            Flavor::detect("https://f4splay.vip/e/abc-123"),
+            Flavor::Sextb
+        );
+        assert_eq!(
+            Flavor::detect("https://SUB.F4SPLAY.VIP/e/abc-123"),
+            Flavor::Sextb
+        );
+        assert_eq!(
+            Flavor::detect("https://edge1.f4s.top/hls/abc/playlist.txt"),
+            Flavor::Sextb
+        );
+        assert_eq!(
+            Flavor::detect("https://cdn1.f4scdn.com/hls/abc/playlist.txt"),
+            Flavor::Sextb
+        );
+        assert!(is_f4stream_host("https://f4splay.vip/e/abc"));
+        assert!(is_f4stream_host("https://edge.f4s.top/p.txt"));
+        assert!(is_f4stream_host("https://cdn.f4scdn.com/p.txt"));
+        assert!(!is_f4stream_host("https://evil-f4splay.vip/e/abc"));
+        assert!(!is_f4stream_host("https://example.com/f4splay.vip"));
+        assert!(!is_f4stream_host("https://f4splay.vip.evil.com/e/abc"));
+        assert!(!is_f4stream_host("https://cdn3.turboviplay.com/x.m3u8"));
     }
 
     #[test]
@@ -233,44 +311,123 @@ mod tests {
             Flavor::detect("https://surrit.com/abc-123/playlist.m3u8"),
             Flavor::Missav
         );
+        assert_eq!(
+            Flavor::detect("https://evil-f4splay.vip/e/abc"),
+            Flavor::Missav
+        );
+        assert_eq!(
+            Flavor::detect("https://example.com/f4splay.vip"),
+            Flavor::Missav
+        );
+        assert_eq!(
+            Flavor::detect("https://evil-turboviplay.com/x.m3u8"),
+            Flavor::Missav
+        );
+        assert_eq!(
+            Flavor::detect("https://example.com/?q=turbosplayer.com"),
+            Flavor::Missav
+        );
         assert_eq!(Flavor::detect(""), Flavor::Missav);
     }
 
     #[test]
-    fn referer_follows_the_host_not_the_flavor() {
+    fn headers_follow_the_host_not_the_flavor() {
+        let missav = RequestHeaders::with_origin(http::REFERER, http::ORIGIN);
+        let f4stream = RequestHeaders::with_origin(http::F4STREAM_REFERER, http::F4STREAM_ORIGIN);
+        let none = RequestHeaders::none();
+
         assert_eq!(
-            Flavor::referer_for("https://surrit.com/abc/1280x720/video.m3u8"),
-            Some("https://missav.ws/")
+            Flavor::headers_for("https://surrit.com/abc/1280x720/video.m3u8"),
+            missav
         );
         assert_eq!(
-            Flavor::referer_for("https://c.surrit.com/abc/1280x720/video.m3u8"),
-            Some("https://missav.ws/")
-        );
-        // The turboviplay family, where a foreign Referer comes back `429`.
-        assert_eq!(
-            Flavor::referer_for("https://cdn.turboviplay.com/data3/a/a.m3u8"),
-            None
+            Flavor::headers_for("https://c.surrit.com/abc/1280x720/video.m3u8"),
+            missav
         );
         assert_eq!(
-            Flavor::referer_for("https://g278.turbosplayer.com/file/x/master.m3u8"),
-            None
+            Flavor::headers_for("https://SURRIT.COM/abc/video.m3u8"),
+            missav
         );
         assert_eq!(
-            Flavor::referer_for("https://lh3.googleusercontent.com/d/abc=d"),
-            None
+            Flavor::headers_for("https://C.SURRIT.COM/abc/video.m3u8"),
+            missav
         );
-        // Exact host match only — spoofed hosts, paths, and queries must not receive Referer.
+
+        assert_eq!(Flavor::headers_for("https://f4splay.vip/v/token"), f4stream);
         assert_eq!(
-            Flavor::referer_for("https://SURRIT.COM/abc/video.m3u8"),
-            Some("https://missav.ws/")
+            Flavor::headers_for("https://SUB.F4SPLAY.VIP/v/token"),
+            f4stream
         );
         assert_eq!(
-            Flavor::referer_for("https://C.SURRIT.COM/abc/video.m3u8"),
-            Some("https://missav.ws/")
+            Flavor::headers_for("https://f4s.top/hls/playlist.txt"),
+            f4stream
         );
-        assert_eq!(Flavor::referer_for("https://notsurrit.com/x"), None);
-        assert_eq!(Flavor::referer_for("https://evil.example/surrit.com/x"), None);
-        assert_eq!(Flavor::referer_for("https://evil.example/?q=surrit.com"), None);
+        assert_eq!(
+            Flavor::headers_for("https://edge1.f4s.top/hls/seg_00000.png"),
+            f4stream
+        );
+
+        // Hosts that must receive neither Referer nor Origin.
+        assert_eq!(
+            Flavor::headers_for("https://cdn.f4scdn.com/hls/playlist.txt"),
+            none
+        );
+        assert_eq!(
+            Flavor::headers_for("https://f4scdn.com/hls/seg_00000.png"),
+            none
+        );
+        assert_eq!(
+            Flavor::headers_for("https://cdn.turboviplay.com/data3/a/a.m3u8"),
+            none
+        );
+        assert_eq!(
+            Flavor::headers_for("https://g278.turbosplayer.com/file/x/master.m3u8"),
+            none
+        );
+        assert_eq!(
+            Flavor::headers_for("https://lh3.googleusercontent.com/d/abc=d"),
+            none
+        );
+
+        // Spoofed hosts, paths, and queries must not receive Referer or Origin.
+        assert_eq!(Flavor::headers_for("https://not-surrit.com/x"), none);
+        assert_eq!(Flavor::headers_for("https://notsurrit.com/x"), none);
+        assert_eq!(
+            Flavor::headers_for("https://evil.example/surrit.com/x"),
+            none
+        );
+        assert_eq!(
+            Flavor::headers_for("https://evil.example/?q=surrit.com"),
+            none
+        );
+        assert_eq!(Flavor::headers_for("https://notf4splay.vip/x"), none);
+        assert_eq!(Flavor::headers_for("https://evil-f4splay.vip/x"), none);
+        assert_eq!(Flavor::headers_for("https://f4splay.vip.evil.com/x"), none);
+        assert_eq!(
+            Flavor::headers_for("https://evil.example/f4splay.vip"),
+            none
+        );
+        assert_eq!(Flavor::headers_for("https://notf4s.top/x"), none);
+        assert_eq!(Flavor::headers_for("https://f4s.top.evil.com/x"), none);
+        assert_eq!(Flavor::headers_for("https://.f4splay.vip/x"), none);
+        assert_eq!(Flavor::headers_for("https://..f4splay.vip/x"), none);
+        assert_eq!(Flavor::headers_for("https://a..f4splay.vip/x"), none);
+        assert_eq!(Flavor::headers_for("https://other.surrit.com/x"), none);
+        assert_eq!(Flavor::headers_for("https://a.c.surrit.com/x"), none);
+        assert_eq!(Flavor::headers_for("ftp://surrit.com/x"), none);
+        assert_eq!(Flavor::headers_for("ftp://f4splay.vip/x"), none);
+        assert_eq!(Flavor::headers_for("not-a-url"), none);
+
+        assert!(Flavor::is_f4scdn_host(
+            "https://f4scdn.com/hls/playlist.txt"
+        ));
+        assert!(Flavor::is_f4scdn_host("https://cdn.f4scdn.com/hls/seg.png"));
+        assert!(!Flavor::is_f4scdn_host("https://..f4scdn.com/hls/seg.png"));
+        assert!(!Flavor::is_f4scdn_host(
+            "https://evil-f4scdn.com/hls/seg.png"
+        ));
+        assert!(!Flavor::is_f4scdn_host("ftp://f4scdn.com/hls/seg.png"));
+        assert!(!Flavor::is_f4scdn_host("https://f4splay.vip/hls/seg.png"));
     }
 
     #[test]

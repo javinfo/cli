@@ -256,7 +256,7 @@ impl SegmentFetcher {
         let client = self.client.clone();
         self.fetch_primary_initial_with(seg, move |url| {
             let client = client.clone();
-            async move { fetch_bytes_with_retry_after(&client, &url, Flavor::referer_for(&url)).await }
+            async move { fetch_bytes_with_retry_after(&client, &url, Flavor::headers_for).await }
         })
         .await
     }
@@ -396,11 +396,11 @@ impl SegmentFetcher {
             initial_hard_missing,
             move |url| {
                 let client = playlist_client.clone();
-                async move { fetch_text(&client, &url, Flavor::referer_for(&url)).await }
+                async move { fetch_text(&client, &url, Flavor::headers_for).await }
             },
             move |url| {
                 let client = seg_client.clone();
-                async move { fetch_bytes_with_retry_after(&client, &url, Flavor::referer_for(&url)).await }
+                async move { fetch_bytes_with_retry_after(&client, &url, Flavor::headers_for).await }
             },
         )
         .await
@@ -1036,9 +1036,8 @@ fn looks_like_markup_or_json(body: &[u8]) -> bool {
 pub async fn fetch_cover_candidates(client: &Client, urls: &[String]) -> Result<Bytes> {
     let mut last_err = eyre!("no cover URLs provided");
     for url in urls {
-        let referer = Flavor::referer_for(url);
         for attempt in 0..3u32 {
-            match fetch_image_bytes(client, url, referer).await {
+            match fetch_image_bytes(client, url, |hop| Flavor::headers_for(hop).referer).await {
                 Ok((status, content_type, body)) if status.is_success() => {
                     if is_valid_cover_response(content_type.as_deref(), &body) {
                         return Ok(body);

@@ -7,13 +7,14 @@ use axum::routing::get;
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
-use tracing::{error, info};
+use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
 
 use crate::download::resolve::canary_probe;
+use crate::serve::embed;
 use crate::serve::flavor::{is_bare_surrit, is_c_surrit, sibling_surrit_url, Flavor, SurritHostState};
 use crate::serve::hls::{
-    self, count_ts_segments, rewrite_absolute_segments, rewrite_segment_names,
+    self, count_ts_segments, rewrite_segment_names, rewrite_segments_to_table,
 };
 use crate::serve::state::AppState;
 use crate::util::http::{fetch_bytes, fetch_text};
@@ -128,69 +129,48 @@ enum PlaylistError {
 /// segments on bare `surrit.com` while still failing fast on a dead stream.
 const MAX_CONSECUTIVE_GAPS: u8 = 3;
 
-async fn resolve_playlist(
-    state: &AppState,
-    token: &str,
-) -> Result<(String, String, usize, String), PlaylistError> {
-    let (master, max_height, filename) = {
-        let store = state.sessions.read().await;
-        let Some(s) = store.get(token) else {
-            return Err(PlaylistError::NotFound);
-        };
-        (
-            s.master.clone(),
-            s.max_height,
-            crate::serve::session::playlist_filename(&s.code),
-        )
-    };
+struct ResolvedStream {
+    variant_url: String,
+    variant_txt: String,
+    ranked: Vec<String>,
+    flavor: Flavor,
+    embed_url: Option<String>,
+}
 
-    let candidates = Flavor::master_candidates(&master);
-    let mut resolved = None;
-    let mut canary_fallback: Option<(String, String, Vec<String>, Flavor)> = None;
+async fn resolve_stream_from_master(
+    client: &reqwest::Client,
+    master: &str,
+    max_height: u32,
+) -> color_eyre::eyre::Result<ResolvedStream> {
+    let candidates = Flavor::master_candidates(master);
+    let mut resolved: Option<ResolvedStream> = None;
+    let mut canary_fallback: Option<ResolvedStream> = None;
     let mut last_err: Option<color_eyre::eyre::Report> = None;
 
     'candidates: for cand in candidates {
-        let mut cand_master = cand;
-        let mut master_txt =
-            match fetch_text(&state.client, &cand_master, Flavor::referer_for(&cand_master)).await {
-                Ok(txt) => txt,
-                Err(e) => {
-                    info!(candidate = %cand_master, "master unavailable, trying next: {e}");
-                    last_err = Some(e);
-                    continue;
-                }
-            };
-
-        // sextb hands out embed-page links as often as CDN links; the playlist is
-        // inside the HTML, and the flavor has to be re-read from the resolved URL
-        // because the embed host says nothing about the segments behind it.
-        let mut cand_flavor = Flavor::detect(&cand_master);
-        if !hls::is_playlist(&master_txt) {
-            let Some(found) = hls::embedded_playlist(&master_txt).map(str::to_string) else {
-                last_err = Some(color_eyre::eyre::eyre!(
-                    "{cand_master} is not a playlist and carries no stream link — the stream may have expired"
-                ));
+        let master_res = match embed::resolve_master_playlist(client, &cand).await {
+            Ok(res) => res,
+            Err(e) => {
+                info!(candidate = %cand, "master unavailable, trying next: {e}");
+                last_err = Some(e.into());
                 continue;
-            };
-            cand_flavor = Flavor::detect(&found);
-            match fetch_text(&state.client, &found, Flavor::referer_for(&found)).await {
-                Ok(txt) => {
-                    master_txt = txt;
-                    cand_master = found;
-                }
-                Err(e) => {
-                    info!(candidate = %found, "embedded master unavailable, trying next: {e}");
-                    last_err = Some(e);
-                    continue;
-                }
             }
-        }
+        };
+
+        let embed_url = master_res.is_f4stream.then(|| cand.clone());
+        let cand_flavor = master_res.flavor;
 
         // Walk the ranked variants: masters advertise heights whose CDN link is
         // already dead, and the next one down usually plays.
-        let ranked = hls::rank_variants(&cand_master, &master_txt, max_height);
+        let ranked = hls::rank_variants(&master_res.url, &master_res.body, max_height);
         for url in &ranked {
-            match fetch_text(&state.client, url, Flavor::referer_for(url)).await {
+            let fetched =
+                if *url == master_res.url && !master_res.body.contains("#EXT-X-STREAM-INF:") {
+                    Ok(master_res.body.clone())
+                } else {
+                    fetch_text(client, url, Flavor::headers_for).await
+                };
+            match fetched {
                 Ok(txt) if hls::is_playlist(&txt) => {
                     if let Some(reason) = hls::unsupported_playlist_reason(&txt) {
                         info!(variant = %url, "skipping unsupported variant: {reason}");
@@ -208,13 +188,25 @@ async fn resolve_playlist(
                         info!(variant = %url, "variant playlist has no segments, trying the next");
                         continue;
                     }
-                    if canary_probe(&state.client, &seg_urls).await {
-                        resolved = Some((url.clone(), txt, ranked, cand_flavor));
+                    if canary_probe(client, &seg_urls).await {
+                        resolved = Some(ResolvedStream {
+                            variant_url: url.clone(),
+                            variant_txt: txt,
+                            ranked,
+                            flavor: cand_flavor,
+                            embed_url,
+                        });
                         break 'candidates;
                     }
                     info!(variant = %url, segs = seg_urls.len(), "variant failed canary probe, trying next");
                     if canary_fallback.is_none() {
-                        canary_fallback = Some((url.clone(), txt, ranked.clone(), cand_flavor));
+                        canary_fallback = Some(ResolvedStream {
+                            variant_url: url.clone(),
+                            variant_txt: txt,
+                            ranked: ranked.clone(),
+                            flavor: cand_flavor,
+                            embed_url: embed_url.clone(),
+                        });
                     }
                 }
                 Ok(_) => {
@@ -224,16 +216,46 @@ async fn resolve_playlist(
             }
         }
         last_err = Some(color_eyre::eyre::eyre!(
-            "no variant of {cand_master} could be fetched ({} tried) — the stream may have expired",
+            "no variant of {} could be fetched ({} tried) — the stream may have expired",
+            master_res.url,
             ranked.len()
         ));
     }
 
-    let Some((variant_url, variant_txt, ranked, flavor)) = resolved.or(canary_fallback) else {
-        return Err(PlaylistError::Other(last_err.unwrap_or_else(|| {
-            color_eyre::eyre::eyre!("could not resolve playlist {master}")
-        })));
+    resolved.or(canary_fallback).ok_or_else(|| {
+        last_err.unwrap_or_else(|| color_eyre::eyre::eyre!("could not resolve playlist {master}"))
+    })
+}
+
+async fn resolve_playlist(
+    state: &AppState,
+    token: &str,
+) -> Result<(String, String, usize, String), PlaylistError> {
+    let (master, max_height, filename, refresh_lock) = {
+        let store = state.sessions.read().await;
+        let Some(s) = store.get(token) else {
+            return Err(PlaylistError::NotFound);
+        };
+        (
+            s.master.clone(),
+            s.max_height,
+            crate::serve::session::playlist_filename(&s.code),
+            Arc::clone(&s.refresh_lock),
+        )
     };
+
+    // Same lock ordering as `refresh_f4stream_session`: `refresh_lock` -> transient `sessions`.
+    let _refresh_guard = refresh_lock.lock().await;
+
+    let ResolvedStream {
+        variant_url,
+        variant_txt,
+        ranked,
+        flavor,
+        embed_url,
+    } = resolve_stream_from_master(&state.client, &master, max_height)
+        .await
+        .map_err(PlaylistError::Other)?;
 
     // missav: segments are names under one directory, bytes already clean TS.
     // Keep the other variant directories from the master so a single evicted
@@ -254,7 +276,7 @@ async fn resolve_playlist(
             )
         }
         Flavor::Sextb => {
-            let (body, urls) = rewrite_absolute_segments(&variant_txt);
+            let (body, urls) = rewrite_segments_to_table(&variant_txt, &variant_url);
             (body, None, Vec::new(), urls, ".jpeg".to_string())
         }
     };
@@ -270,6 +292,9 @@ async fn resolve_playlist(
         s.host_state = Arc::new(SurritHostState::new(is_c_surrit(&variant_url)));
         s.seg_ext = seg_ext;
         s.segments = segments;
+        s.segment_gen = s.segment_gen.wrapping_add(1);
+        s.embed_url = embed_url;
+        s.refresh_cooldown_until = None;
         // `segment()` reads the flavor back out, so an embed-resolved one has to
         // land here or the bodies get handled as missav's.
         s.flavor = flavor;
@@ -288,7 +313,13 @@ struct MissavPlan {
 
 enum SegmentPlan {
     Missav(MissavPlan),
-    Sextb { url: String },
+    Sextb {
+        idx: usize,
+        url: String,
+        segment_gen: u64,
+        can_refresh: bool,
+        refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    },
 }
 
 fn ts_response(body: Body) -> Response {
@@ -496,93 +527,256 @@ where
     last_status.into_response()
 }
 
+async fn fetch_sextb_segment_once(
+    client: &reqwest::Client,
+    url: &str,
+) -> color_eyre::eyre::Result<(StatusCode, bytes::Bytes)> {
+    // The referer is decided per fetched URL, not per flavor: the segment
+    // host is usually a third one, and a foreign Referer there gets `429`.
+    let mut result = None;
+    for attempt in 0..2u8 {
+        let res = fetch_bytes(client, url, Flavor::headers_for).await;
+        let should_retry = attempt == 0
+            && match &res {
+                Ok((status, _)) => is_transient_status(*status),
+                Err(_) => true,
+            };
+        result = Some(res);
+        if !should_retry {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    result.expect("sextb fetch loop ran at least once")
+}
+
+fn sextb_ok_response(token: &str, file: &str, buf: bytes::Bytes) -> Response {
+    // sextb wraps each segment in a real PNG; ffmpeg-based players
+    // reject the whole stream unless the header comes off first.
+    let skipped = hls::fake_header_len(&buf);
+    let buf = buf.slice(skipped..);
+    info!(
+        token = %short(token),
+        file = %file,
+        kib = format!("{:.0}", buf.len() as f64 / 1024.0),
+        skipped,
+        "SEG 200"
+    );
+    ts_response(Body::from(buf))
+}
+
+async fn refresh_f4stream_session(
+    state: &AppState,
+    token: &str,
+    idx: usize,
+    gen_before: u64,
+    failed_url: &str,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+) -> Option<String> {
+    // Singleflight per session; never hold `state.sessions` across network `.await`.
+    let _guard = refresh_lock.lock().await;
+
+    let (embed_url, max_height) = {
+        let store = state.sessions.read().await;
+        let s = store.get(token)?;
+        if s.segment_gen != gen_before {
+            return s
+                .segments
+                .get(idx)
+                .filter(|u| u.as_str() != failed_url)
+                .cloned();
+        }
+        if s.refresh_cooldown_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            info!(token = %short(token), "F4Stream refresh skipped (cooldown active)");
+            return None;
+        }
+        (s.embed_url.clone()?, s.max_height)
+    };
+
+    info!(token = %short(token), %embed_url, idx, "F4Stream 403 — refreshing signed URLs");
+    let refreshed = resolve_stream_from_master(&state.client, &embed_url, max_height)
+        .await
+        .and_then(|stream| {
+            if stream.flavor != Flavor::Sextb {
+                return Err(color_eyre::eyre::eyre!(
+                    "refreshed stream from {embed_url} changed flavor to {:?}",
+                    stream.flavor
+                ));
+            }
+            let (_, new_segments) =
+                rewrite_segments_to_table(&stream.variant_txt, &stream.variant_url);
+            Ok((stream.variant_url, new_segments))
+        });
+
+    let mut store = state.sessions.write().await;
+    let s = store.get_mut(token)?;
+    if s.segment_gen != gen_before {
+        return s
+            .segments
+            .get(idx)
+            .cloned()
+            .filter(|u| u.as_str() != failed_url);
+    }
+
+    match refreshed {
+        Ok((variant_url, new_segments)) => {
+            if new_segments.len() != s.segments.len() {
+                warn!(
+                    token = %short(token),
+                    old_len = s.segments.len(),
+                    new_len = new_segments.len(),
+                    "F4Stream refresh segment count changed"
+                );
+            }
+            if idx >= new_segments.len() {
+                s.refresh_cooldown_until = Some(Instant::now() + state.refresh_error_cooldown);
+                warn!(
+                    token = %short(token),
+                    idx,
+                    new_len = new_segments.len(),
+                    "F4Stream refresh returned fewer segments than requested index"
+                );
+                return None;
+            }
+            s.refresh_cooldown_until = Some(Instant::now() + state.refresh_cooldown);
+            let next_url = new_segments.get(idx).cloned();
+            s.segments = new_segments;
+            s.segment_gen = s.segment_gen.wrapping_add(1);
+            info!(
+                token = %short(token),
+                %variant_url,
+                gen = s.segment_gen,
+                segs = s.segments.len(),
+                "F4Stream signed URLs refreshed"
+            );
+            next_url.filter(|u| u.as_str() != failed_url)
+        }
+        Err(e) => {
+            s.refresh_cooldown_until = Some(Instant::now() + state.refresh_error_cooldown);
+            warn!(token = %short(token), "F4Stream refresh failed: {e:#}");
+            None
+        }
+    }
+}
+
 async fn segment(state: AppState, token: String, file: String) -> Response {
     let plan = {
         let store = state.sessions.read().await;
-        store.get(&token).and_then(|s| match s.flavor {
-            // Disguise is name-only: swap the extension back and append to base.
-            Flavor::Missav => {
-                let upstream_name = file.replacen(".ts", &s.seg_ext, 1);
-                let primary = s
-                    .base
-                    .as_ref()
-                    .map(|base| format!("{base}{upstream_name}"))?;
-                let alts = s
-                    .alt_bases
-                    .iter()
-                    .map(|base| format!("{base}{upstream_name}"))
-                    .collect();
-                Some(SegmentPlan::Missav(MissavPlan {
-                    primary,
-                    alts,
-                    had_gaps: s.consecutive_gaps > 0,
-                    host_state: Arc::clone(&s.host_state),
-                }))
-            }
-            // Disguise is a signed absolute URL: look it up by the name's index.
-            Flavor::Sextb => hls::segment_index(&file)
-                .and_then(|i| s.segments.get(i).cloned())
-                .map(|url| SegmentPlan::Sextb { url }),
-        })
+        match store.get(&token) {
+            None => Err(StatusCode::CONFLICT),
+            Some(s) => match s.flavor {
+                // Disguise is name-only: swap the extension back and append to base.
+                Flavor::Missav => {
+                    let upstream_name = file.replacen(".ts", &s.seg_ext, 1);
+                    match s.base.as_ref() {
+                        Some(base) => {
+                            let primary = format!("{base}{upstream_name}");
+                            let alts = s
+                                .alt_bases
+                                .iter()
+                                .map(|base| format!("{base}{upstream_name}"))
+                                .collect();
+                            Ok(SegmentPlan::Missav(MissavPlan {
+                                primary,
+                                alts,
+                                had_gaps: s.consecutive_gaps > 0,
+                                host_state: Arc::clone(&s.host_state),
+                            }))
+                        }
+                        None => Err(StatusCode::CONFLICT),
+                    }
+                }
+                // Disguise is a signed absolute URL: look it up by the name's index.
+                Flavor::Sextb => {
+                    if s.segments.is_empty() {
+                        Err(StatusCode::CONFLICT)
+                    } else if let Some((idx, url)) = hls::segment_index(&file)
+                        .and_then(|idx| s.segments.get(idx).cloned().map(|url| (idx, url)))
+                    {
+                        Ok(SegmentPlan::Sextb {
+                            idx,
+                            url,
+                            segment_gen: s.segment_gen,
+                            can_refresh: s.embed_url.is_some(),
+                            refresh_lock: Arc::clone(&s.refresh_lock),
+                        })
+                    } else {
+                        Err(StatusCode::NOT_FOUND)
+                    }
+                }
+            },
+        }
     };
 
-    let Some(plan) = plan else {
-        info!(token = %short(&token), file = %file, "409 no playlist loaded");
-        return (
-            StatusCode::CONFLICT,
-            "load the playlist URL first",
-        )
-            .into_response();
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(StatusCode::NOT_FOUND) => {
+            info!(token = %short(&token), file = %file, "404 segment out of range");
+            return (StatusCode::NOT_FOUND, "segment out of range").into_response();
+        }
+        Err(_) => {
+            info!(token = %short(&token), file = %file, "409 no playlist loaded");
+            return (StatusCode::CONFLICT, "load the playlist URL first").into_response();
+        }
     };
 
     match plan {
-        SegmentPlan::Sextb { url } => {
-            // The referer is decided per fetched URL, not per flavor: the segment
-            // host is usually a third one, and a foreign Referer there gets `429`.
-            let mut result = None;
-            for attempt in 0..2u8 {
-                let res = fetch_bytes(&state.client, &url, Flavor::referer_for(&url)).await;
-                let should_retry = attempt == 0
-                    && match &res {
-                        Ok((status, _)) => is_transient_status(*status),
-                        Err(_) => true,
-                    };
-                result = Some(res);
-                if !should_retry {
-                    break;
+        SegmentPlan::Sextb {
+            idx,
+            url,
+            segment_gen,
+            can_refresh,
+            refresh_lock,
+        } => match fetch_sextb_segment_once(&state.client, &url).await {
+            Ok((status, buf)) if status.is_success() => sextb_ok_response(&token, &file, buf),
+            Ok((StatusCode::FORBIDDEN, _)) if can_refresh => {
+                if let Some(new_url) =
+                    refresh_f4stream_session(&state, &token, idx, segment_gen, &url, refresh_lock)
+                        .await
+                {
+                    match fetch_sextb_segment_once(&state.client, &new_url).await {
+                        Ok((status, buf)) if status.is_success() => {
+                            sextb_ok_response(&token, &file, buf)
+                        }
+                        Ok((status, _)) => {
+                            info!(
+                                token = %short(&token),
+                                file = %file,
+                                status = status.as_u16(),
+                                "SEG after F4Stream refresh"
+                            );
+                            status.into_response()
+                        }
+                        Err(e) => {
+                            error!(
+                                token = %short(&token),
+                                file = %file,
+                                "ERR segment after F4Stream refresh {e:#}"
+                            );
+                            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                        }
+                    }
+                } else {
+                    info!(token = %short(&token), file = %file, status = 403, "SEG");
+                    StatusCode::FORBIDDEN.into_response()
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            match result.expect("sextb fetch loop ran at least once") {
-                Ok((status, buf)) if status.is_success() => {
-                    // sextb wraps each segment in a real PNG; ffmpeg-based players
-                    // reject the whole stream unless the header comes off first.
-                    let skipped = hls::fake_header_len(&buf);
-                    let buf = buf.slice(skipped..);
-                    info!(
-                        token = %short(&token),
-                        file = %file,
-                        kib = format!("{:.0}", buf.len() as f64 / 1024.0),
-                        skipped,
-                        "SEG 200"
-                    );
-                    ts_response(Body::from(buf))
-                }
-                Ok((status, _)) => {
-                    info!(token = %short(&token), file = %file, status = status.as_u16(), "SEG");
-                    status.into_response()
-                }
-                Err(e) => {
-                    error!(token = %short(&token), file = %file, "ERR segment {e:#}");
-                    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
-                }
+            Ok((status, _)) => {
+                info!(token = %short(&token), file = %file, status = status.as_u16(), "SEG");
+                status.into_response()
             }
-        }
+            Err(e) => {
+                error!(token = %short(&token), file = %file, "ERR segment {e:#}");
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+            }
+        },
         SegmentPlan::Missav(plan) => {
             let client = state.client.clone();
             fetch_missav_segment(&state, &token, &file, plan, move |url| {
                 let client = client.clone();
-                async move { fetch_bytes(&client, &url, Flavor::referer_for(&url)).await }
+                async move { fetch_bytes(&client, &url, Flavor::headers_for).await }
             })
             .await
         }
@@ -616,7 +810,6 @@ fn short(token: &str) -> &str {
 mod tests {
     use super::*;
     use crate::serve::session::Session;
-    use std::time::Instant;
 
     const BUCKET_PUNISH_XML: &str =
         "<?xml version=\"1.0\"?><Error><Code>BucketPunish</Code></Error>";
@@ -648,6 +841,10 @@ mod tests {
             host_state: Arc::new(SurritHostState::new(false)),
             seg_ext: ".jpeg".to_string(),
             segments: vec![],
+            embed_url: None,
+            segment_gen: 0,
+            refresh_cooldown_until: None,
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             created_at: Instant::now(),
             expires_at: None,
         }
@@ -1136,5 +1333,675 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(r.bytes().await.unwrap().as_ref(), b"sextb-ok");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    fn fake_png_ts(tag: u8) -> Vec<u8> {
+        let mut buf = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        buf.resize(64, 0x00);
+        for n in 0..6 {
+            buf.push(0x47);
+            buf.push(tag);
+            buf.push(n);
+            buf.resize(buf.len() + 185, 0xAA);
+        }
+        buf
+    }
+
+    fn f4stream_media_playlist(count: usize) -> String {
+        let mut out = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:4\n");
+        for i in 0..count {
+            out.push_str(&format!("#EXTINF:4.0,\nseg_{i:05}.png\n"));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn f4stream_full_serve_flow_rewrites_relative_segments_and_strips_png() {
+        use axum::extract::RawQuery;
+        use axum::http::HeaderMap;
+        use std::sync::Mutex;
+
+        let seen_api = Arc::new(Mutex::new(
+            None::<(Option<String>, Option<String>, Option<String>)>,
+        ));
+        let seen_api_c = Arc::clone(&seen_api);
+
+        let upstream = Router::new()
+            .route(
+                "/old-embed",
+                get(|| async {
+                    (
+                        StatusCode::MOVED_PERMANENTLY,
+                        [(header::LOCATION, "/e/vid-1")],
+                        "",
+                    )
+                }),
+            )
+            .route(
+                "/e/vid-1",
+                get(|| async { r#"<div data-api="/api/play/vid-1"></div>"# }),
+            )
+            .route(
+                "/api/play/vid-1",
+                get(move |headers: HeaderMap, RawQuery(query): RawQuery| {
+                    let seen_api_c = Arc::clone(&seen_api_c);
+                    async move {
+                        let origin = headers
+                            .get(header::ORIGIN)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let referer = headers
+                            .get(header::REFERER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        *seen_api_c.lock().unwrap() = Some((origin, referer, query));
+                        r#"{"src":"/hls/vid-1/playlist.txt"}"#
+                    }
+                }),
+            )
+            .route(
+                "/hls/vid-1/playlist.txt",
+                get(|| async {
+                    "#EXTM3U\n\
+                     #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n\
+                     720p/index.txt\n"
+                }),
+            )
+            .route(
+                "/hls/vid-1/720p/index.txt",
+                get(|| async { f4stream_media_playlist(7) }),
+            )
+            .route(
+                "/hls/vid-1/720p/{seg}",
+                get(|Path(seg): Path<String>| async move {
+                    let idx = seg
+                        .strip_prefix("seg_")
+                        .and_then(|s| s.strip_suffix(".png"))
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0);
+                    fake_png_ts(idx)
+                }),
+            );
+
+        let up_base = spawn_server(upstream).await;
+        let client = crate::util::http::build_client().unwrap();
+        let state = AppState::new(client.clone(), 1080, 0, "127.0.0.1".into());
+        let token = "55555555555555555555555555555555";
+        let embed_url = format!("{up_base}/old-embed");
+        state
+            .sessions
+            .write()
+            .await
+            .insert(make_session(token, embed_url.clone(), 720));
+
+        let proxy_base = spawn_server(router(state.clone())).await;
+        let pl = client
+            .get(format!("{proxy_base}/s/{token}/HDKA-326.m3u8"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pl.status(), StatusCode::OK);
+        let pl_body = pl.text().await.unwrap();
+        for i in 0..7 {
+            assert!(pl_body.contains(&format!("video{i}.ts")), "{pl_body}");
+        }
+        assert!(!pl_body.contains("seg_00000.png"), "{pl_body}");
+
+        let (origin, referer, query) = seen_api.lock().unwrap().clone().unwrap();
+        assert_eq!(origin.as_deref(), Some(up_base.as_str()));
+        assert_eq!(referer.as_deref(), Some(format!("{up_base}/").as_str()));
+        assert_eq!(
+            query.as_deref(),
+            Some("ab=0&sb=1&r=https%3A%2F%2Fsextb.net%2F")
+        );
+
+        let seg0 = client
+            .get(format!("{proxy_base}/s/{token}/video0.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(seg0.status(), StatusCode::OK);
+        let bytes = seg0.bytes().await.unwrap();
+        assert_eq!(bytes.as_ref(), &fake_png_ts(0)[64..]);
+        assert_eq!(bytes[0], 0x47);
+
+        let store = state.sessions.read().await;
+        let s = store.get(token).unwrap();
+        assert_eq!(s.flavor, Flavor::Sextb);
+        assert_eq!(s.embed_url.as_deref(), Some(embed_url.as_str()));
+        assert_eq!(s.segment_gen, 1);
+    }
+
+    #[tokio::test]
+    async fn f4stream_mid_session_403_refreshes_once_with_singleflight() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let v1_expired = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let api_hits_c = Arc::clone(&api_hits);
+        let v1_expired_c = Arc::clone(&v1_expired);
+        let barrier_c = Arc::clone(&barrier);
+
+        let upstream = Router::new()
+            .route(
+                "/e/vid-sf",
+                get(|| async { r#"<div data-api="/api/play/vid-sf"></div>"# }),
+            )
+            .route(
+                "/api/play/vid-sf",
+                get(move || {
+                    let api_hits_c = Arc::clone(&api_hits_c);
+                    async move {
+                        let n = api_hits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n > 1 {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        format!(r#"{{"src":"/hls/v{n}/playlist.txt"}}"#)
+                    }
+                }),
+            )
+            .route(
+                "/hls/{ver}/playlist.txt",
+                get(|Path(_ver): Path<String>| async {
+                    "#EXTM3U\n\
+                     #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n\
+                     720p/index.txt\n"
+                }),
+            )
+            .route(
+                "/hls/{ver}/720p/index.txt",
+                get(|Path(_ver): Path<String>| async { f4stream_media_playlist(7) }),
+            )
+            .route(
+                "/hls/{ver}/720p/{seg}",
+                get(move |Path((ver, seg)): Path<(String, String)>| {
+                    let v1_expired_c = Arc::clone(&v1_expired_c);
+                    let barrier_c = Arc::clone(&barrier_c);
+                    async move {
+                        let idx = seg
+                            .strip_prefix("seg_")
+                            .and_then(|s| s.strip_suffix(".png"))
+                            .and_then(|s| s.parse::<u8>().ok())
+                            .unwrap_or(0);
+                        if ver == "v1" && v1_expired_c.load(Ordering::SeqCst) {
+                            if idx == 2 || idx == 3 {
+                                tokio::time::timeout(Duration::from_secs(5), barrier_c.wait())
+                                    .await
+                                    .expect("barrier wait timed out");
+                            }
+                            return (StatusCode::FORBIDDEN, Vec::new());
+                        }
+                        let tag = if ver == "v2" { 0x20 + idx } else { 0x10 + idx };
+                        (StatusCode::OK, fake_png_ts(tag))
+                    }
+                }),
+            );
+
+        let up_base = spawn_server(upstream).await;
+        let client = crate::util::http::build_client().unwrap();
+        let state = AppState::new(client.clone(), 1080, 0, "127.0.0.1".into());
+        let token = "66666666666666666666666666666666";
+        let embed_url = format!("{up_base}/e/vid-sf");
+        state
+            .sessions
+            .write()
+            .await
+            .insert(make_session(token, embed_url.clone(), 720));
+
+        let proxy_base = spawn_server(router(state.clone())).await;
+
+        let pl = client
+            .get(format!("{proxy_base}/s/{token}/HDKA-326.m3u8"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pl.status(), StatusCode::OK);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+
+        // Signed URL v1 expires mid-session; two concurrent segment fetches must trigger one refresh.
+        v1_expired.store(true, Ordering::SeqCst);
+        let (r2, r3) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                client
+                    .get(format!("{proxy_base}/s/{token}/video2.ts"))
+                    .send(),
+                client
+                    .get(format!("{proxy_base}/s/{token}/video3.ts"))
+                    .send()
+            )
+        })
+        .await
+        .expect("concurrent singleflight refresh timed out");
+        let r2 = r2.unwrap();
+        let r3 = r3.unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(r2.bytes().await.unwrap().as_ref(), &fake_png_ts(0x22)[64..]);
+        assert_eq!(r3.bytes().await.unwrap().as_ref(), &fake_png_ts(0x23)[64..]);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+
+        let store = state.sessions.read().await;
+        let s = store.get(token).unwrap();
+        assert_eq!(s.embed_url.as_deref(), Some(embed_url.as_str()));
+        assert_eq!(s.segment_gen, 2);
+    }
+
+    #[tokio::test]
+    async fn f4stream_refresh_cooldown_prevents_retry_loop_on_persistent_403() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let api_hits_c = Arc::clone(&api_hits);
+
+        let upstream = Router::new()
+            .route(
+                "/e/vid-403",
+                get(|| async { r#"<div data-api="/api/play/vid-403"></div>"# }),
+            )
+            .route(
+                "/api/play/vid-403",
+                get(move || {
+                    let api_hits_c = Arc::clone(&api_hits_c);
+                    async move {
+                        let n = api_hits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        format!(r#"{{"src":"/hls/v{n}/playlist.txt"}}"#)
+                    }
+                }),
+            )
+            .route(
+                "/hls/{ver}/playlist.txt",
+                get(|Path(_ver): Path<String>| async {
+                    "#EXTM3U\n\
+                     #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n\
+                     720p/index.txt\n"
+                }),
+            )
+            .route(
+                "/hls/{ver}/720p/index.txt",
+                get(|Path(_ver): Path<String>| async { f4stream_media_playlist(7) }),
+            )
+            .route(
+                "/hls/{ver}/720p/{seg}",
+                get(|Path((_ver, _seg)): Path<(String, String)>| async {
+                    (StatusCode::FORBIDDEN, "denied")
+                }),
+            );
+
+        let up_base = spawn_server(upstream).await;
+        let client = crate::util::http::build_client().unwrap();
+        let state = AppState::new(client.clone(), 1080, 0, "127.0.0.1".into());
+        let token = "77777777777777777777777777777777";
+        state.sessions.write().await.insert(make_session(
+            token,
+            format!("{up_base}/e/vid-403"),
+            720,
+        ));
+
+        let proxy_base = spawn_server(router(state)).await;
+
+        let pl = client
+            .get(format!("{proxy_base}/s/{token}/HDKA-326.m3u8"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pl.status(), StatusCode::OK);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+
+        // First 403 refreshes once (v1 -> v2); refreshed v2 still returns 403 and must not loop.
+        let r0 = client
+            .get(format!("{proxy_base}/s/{token}/video0.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), StatusCode::FORBIDDEN);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+
+        // Subsequent 403 within cooldown must not re-hit `/api/play/`.
+        let r1 = client
+            .get(format!("{proxy_base}/s/{token}/video1.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn f4stream_refresh_succeeds_after_cooldown_expires() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let active_ver = Arc::new(AtomicUsize::new(1));
+        let api_hits_c = Arc::clone(&api_hits);
+        let active_ver_c = Arc::clone(&active_ver);
+
+        let upstream = Router::new()
+            .route(
+                "/e/vid-cd",
+                get(|| async { r#"<div data-api="/api/play/vid-cd"></div>"# }),
+            )
+            .route(
+                "/api/play/vid-cd",
+                get(move || {
+                    let api_hits_c = Arc::clone(&api_hits_c);
+                    async move {
+                        let n = api_hits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        format!(r#"{{"src":"/hls/v{n}/playlist.txt"}}"#)
+                    }
+                }),
+            )
+            .route(
+                "/hls/{ver}/playlist.txt",
+                get(|Path(_ver): Path<String>| async {
+                    "#EXTM3U\n\
+                     #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n\
+                     720p/index.txt\n"
+                }),
+            )
+            .route(
+                "/hls/{ver}/720p/index.txt",
+                get(|Path(_ver): Path<String>| async { f4stream_media_playlist(7) }),
+            )
+            .route(
+                "/hls/{ver}/720p/{seg}",
+                get(move |Path((ver, seg)): Path<(String, String)>| {
+                    let active_ver_c = Arc::clone(&active_ver_c);
+                    async move {
+                        let v = ver
+                            .strip_prefix('v')
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if v < active_ver_c.load(Ordering::SeqCst) {
+                            return (StatusCode::FORBIDDEN, Vec::new());
+                        }
+                        let idx = seg
+                            .strip_prefix("seg_")
+                            .and_then(|s| s.strip_suffix(".png"))
+                            .and_then(|s| s.parse::<u8>().ok())
+                            .unwrap_or(0);
+                        (StatusCode::OK, fake_png_ts((v as u8) * 0x10 + idx))
+                    }
+                }),
+            );
+
+        let up_base = spawn_server(upstream).await;
+        let client = crate::util::http::build_client().unwrap();
+        let mut state = AppState::new(client.clone(), 1080, 0, "127.0.0.1".into());
+        state.refresh_cooldown = Duration::from_millis(20);
+        let token = "88888888888888888888888888888888";
+        state.sessions.write().await.insert(make_session(
+            token,
+            format!("{up_base}/e/vid-cd"),
+            720,
+        ));
+
+        let proxy_base = spawn_server(router(state.clone())).await;
+
+        let pl = client
+            .get(format!("{proxy_base}/s/{token}/HDKA-326.m3u8"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pl.status(), StatusCode::OK);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+
+        // Expire v1 -> first refresh to v2 succeeds.
+        active_ver.store(2, Ordering::SeqCst);
+        let r0 = client
+            .get(format!("{proxy_base}/s/{token}/video0.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), StatusCode::OK);
+        assert_eq!(r0.bytes().await.unwrap().as_ref(), &fake_png_ts(0x20)[64..]);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+
+        // Immediately expire v2 -> gated by refresh_cooldown.
+        active_ver.store(3, Ordering::SeqCst);
+        let gated = client
+            .get(format!("{proxy_base}/s/{token}/video0.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gated.status(), StatusCode::FORBIDDEN);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+
+        // Wait past refresh_cooldown -> refresh to v3 succeeds.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let recovered = client
+            .get(format!("{proxy_base}/s/{token}/video0.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(recovered.status(), StatusCode::OK);
+        assert_eq!(
+            recovered.bytes().await.unwrap().as_ref(),
+            &fake_png_ts(0x30)[64..]
+        );
+        assert_eq!(api_hits.load(Ordering::SeqCst), 3);
+
+        let store = state.sessions.read().await;
+        assert_eq!(store.get(token).unwrap().segment_gen, 3);
+    }
+
+    #[tokio::test]
+    async fn direct_f4stream_playlist_403_does_not_refresh() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let expired = Arc::new(AtomicBool::new(false));
+        let seg_hits = Arc::new(AtomicUsize::new(0));
+        let expired_c = Arc::clone(&expired);
+        let seg_hits_c = Arc::clone(&seg_hits);
+
+        let upstream = Router::new()
+            .route(
+                "/hls/direct/720p/index.txt",
+                get(|| async { f4stream_media_playlist(2) }),
+            )
+            .route(
+                "/hls/direct/720p/{seg}",
+                get(move |Path(_seg): Path<String>| {
+                    let expired_c = Arc::clone(&expired_c);
+                    let seg_hits_c = Arc::clone(&seg_hits_c);
+                    async move {
+                        seg_hits_c.fetch_add(1, Ordering::SeqCst);
+                        if expired_c.load(Ordering::SeqCst) {
+                            (StatusCode::FORBIDDEN, Vec::new())
+                        } else {
+                            (StatusCode::OK, fake_png_ts(0x10))
+                        }
+                    }
+                }),
+            );
+
+        let up_base = spawn_server(upstream).await;
+        let client = crate::util::http::build_client().unwrap();
+        let state = AppState::new(client.clone(), 1080, 0, "127.0.0.1".into());
+        let token = "99999999999999999999999999999999";
+        let mut s = make_session(token, format!("{up_base}/hls/direct/720p/index.txt"), 720);
+        s.flavor = Flavor::Sextb;
+        s.embed_url = None;
+        s.segments = vec![
+            format!("{up_base}/hls/direct/720p/seg_00000.png"),
+            format!("{up_base}/hls/direct/720p/seg_00001.png"),
+        ];
+        state.sessions.write().await.insert(s);
+
+        let proxy_base = spawn_server(router(state.clone())).await;
+
+        expired.store(true, Ordering::SeqCst);
+        let r0 = client
+            .get(format!("{proxy_base}/s/{token}/video0.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), StatusCode::FORBIDDEN);
+        assert_eq!(seg_hits.load(Ordering::SeqCst), 1);
+
+        let store = state.sessions.read().await;
+        let s = store.get(token).unwrap();
+        assert!(s.embed_url.is_none());
+        assert_eq!(s.segment_gen, 0);
+        assert!(s.refresh_cooldown_until.is_none());
+    }
+
+    #[tokio::test]
+    async fn f4stream_transient_refresh_failure_uses_error_cooldown_and_recovers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let v1_expired = Arc::new(AtomicBool::new(false));
+        let api_hits_c = Arc::clone(&api_hits);
+        let v1_expired_c = Arc::clone(&v1_expired);
+
+        let upstream = Router::new()
+            .route(
+                "/e/vid-err",
+                get(|| async { r#"<div data-api="/api/play/vid-err"></div>"# }),
+            )
+            .route(
+                "/api/play/vid-err",
+                get(move || {
+                    let api_hits_c = Arc::clone(&api_hits_c);
+                    async move {
+                        let n = api_hits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 2 {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "transient upstream error".to_string(),
+                            )
+                        } else {
+                            let ver = if n == 1 { 1 } else { 2 };
+                            (
+                                StatusCode::OK,
+                                format!(r#"{{"src":"/hls/v{ver}/playlist.txt"}}"#),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/hls/{ver}/playlist.txt",
+                get(|Path(_ver): Path<String>| async {
+                    "#EXTM3U\n\
+                     #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n\
+                     720p/index.txt\n"
+                }),
+            )
+            .route(
+                "/hls/{ver}/720p/index.txt",
+                get(|Path(_ver): Path<String>| async { f4stream_media_playlist(7) }),
+            )
+            .route(
+                "/hls/{ver}/720p/{seg}",
+                get(move |Path((ver, seg)): Path<(String, String)>| {
+                    let v1_expired_c = Arc::clone(&v1_expired_c);
+                    async move {
+                        if ver == "v1" && v1_expired_c.load(Ordering::SeqCst) {
+                            return (StatusCode::FORBIDDEN, Vec::new());
+                        }
+                        let idx = seg
+                            .strip_prefix("seg_")
+                            .and_then(|s| s.strip_suffix(".png"))
+                            .and_then(|s| s.parse::<u8>().ok())
+                            .unwrap_or(0);
+                        let tag = if ver == "v2" { 0x20 + idx } else { 0x10 + idx };
+                        (StatusCode::OK, fake_png_ts(tag))
+                    }
+                }),
+            );
+
+        let up_base = spawn_server(upstream).await;
+        let client = crate::util::http::build_client().unwrap();
+        let mut state = AppState::new(client.clone(), 1080, 0, "127.0.0.1".into());
+        // Keep success cooldown long so recovery proves error cooldown was used.
+        state.refresh_cooldown = Duration::from_secs(30);
+        state.refresh_error_cooldown = Duration::from_millis(20);
+        let token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        state.sessions.write().await.insert(make_session(
+            token,
+            format!("{up_base}/e/vid-err"),
+            720,
+        ));
+
+        let proxy_base = spawn_server(router(state.clone())).await;
+
+        let pl = client
+            .get(format!("{proxy_base}/s/{token}/HDKA-326.m3u8"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pl.status(), StatusCode::OK);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+
+        // First refresh fails with 500 -> returns 403 and starts short error cooldown.
+        v1_expired.store(true, Ordering::SeqCst);
+        let r0 = client
+            .get(format!("{proxy_base}/s/{token}/video0.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), StatusCode::FORBIDDEN);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+
+        // Immediate retry within error cooldown does not re-hit `/api/play/`.
+        let r1 = client
+            .get(format!("{proxy_base}/s/{token}/video1.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+
+        // After error cooldown expires, retry refreshes to v2 and succeeds.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let recovered = client
+            .get(format!("{proxy_base}/s/{token}/video0.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(recovered.status(), StatusCode::OK);
+        assert_eq!(
+            recovered.bytes().await.unwrap().as_ref(),
+            &fake_png_ts(0x20)[64..]
+        );
+        assert_eq!(api_hits.load(Ordering::SeqCst), 3);
+
+        let store = state.sessions.read().await;
+        assert_eq!(store.get(token).unwrap().segment_gen, 2);
+    }
+
+    #[tokio::test]
+    async fn sextb_distinguishes_409_unloaded_and_404_out_of_range() {
+        let client = crate::util::http::build_client().unwrap();
+        let state = AppState::new(client.clone(), 1080, 0, "127.0.0.1".into());
+        let token = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut s = make_session(token, "https://cdn.turboviplay.com/m.m3u8".into(), 720);
+        s.flavor = Flavor::Sextb;
+        state.sessions.write().await.insert(s);
+
+        let proxy_base = spawn_server(router(state.clone())).await;
+
+        let unloaded = client
+            .get(format!("{proxy_base}/s/{token}/video0.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unloaded.status(), StatusCode::CONFLICT);
+
+        {
+            let mut store = state.sessions.write().await;
+            let s = store.get_mut(token).unwrap();
+            s.segments = vec!["http://127.0.0.1:1/seg0".to_string()];
+        }
+
+        let oob = client
+            .get(format!("{proxy_base}/s/{token}/video99.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oob.status(), StatusCode::NOT_FOUND);
     }
 }

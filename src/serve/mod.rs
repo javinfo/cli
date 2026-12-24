@@ -1,4 +1,5 @@
 pub mod control;
+pub mod embed;
 pub mod flavor;
 pub mod hls;
 pub mod router;

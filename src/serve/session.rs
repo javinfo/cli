@@ -38,6 +38,15 @@ pub struct Session {
     /// Resolved absolute segment URLs, indexed by the N in `videoN.ts`. Empty on
     /// the missav path, which derives each URL from `base` + name instead.
     pub segments: Vec<String>,
+    /// Durable embed URL stored when resolving an F4Stream embed (never
+    /// overwritten with an expiring signed playlist URL).
+    pub embed_url: Option<String>,
+    /// Monotonically incremented whenever `segments` is populated or refreshed.
+    pub segment_gen: u64,
+    /// Deadline before the next F4Stream refresh attempt is allowed.
+    pub refresh_cooldown_until: Option<Instant>,
+    /// Singleflight lock serializing concurrent mid-session `403` refreshes.
+    pub refresh_lock: Arc<tokio::sync::Mutex<()>>,
     #[allow(dead_code)]
     pub created_at: Instant,
     pub expires_at: Option<Instant>,
@@ -225,6 +234,10 @@ mod tests {
             host_state: Arc::new(SurritHostState::new(false)),
             seg_ext: ".jpeg".to_string(),
             segments: vec![],
+            embed_url: None,
+            segment_gen: 0,
+            refresh_cooldown_until: None,
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             created_at: Instant::now(),
             expires_at: Some(Instant::now() - Duration::from_secs(1)),
         };

@@ -9,6 +9,7 @@ use reqwest::Client;
 use tracing::debug;
 
 use crate::api::{JavinfoClient, MovieResponse, Streams};
+use crate::serve::embed::resolve_master_playlist;
 use crate::serve::flavor::{canonical_variant_key, is_bare_surrit, is_c_surrit, Flavor};
 pub use crate::serve::flavor::sibling_surrit_url;
 use crate::serve::hls::{self, resolve_url, RankedVariant};
@@ -127,45 +128,23 @@ pub async fn resolve_hls(
     let mut first_master_failed = false;
 
     for (idx, cand) in candidates.iter().enumerate() {
-        let mut cand_master = cand.clone();
-        let mut master_txt =
-            match fetch_text(http, &cand_master, Flavor::referer_for(&cand_master)).await {
-                Ok(txt) => txt,
-                Err(e) => {
-                    debug!(candidate = %cand_master, "master unavailable, trying next: {e}");
-                    if idx == 0 {
-                        first_master_failed = true;
-                    }
-                    last_err = Some(e);
-                    continue;
+        let resolved = match resolve_master_playlist(http, cand).await {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                debug!(candidate = %cand, "master unavailable, trying next: {e}");
+                if idx == 0 {
+                    first_master_failed = true;
                 }
-            };
-
-        if !hls::is_playlist(&master_txt) {
-            let Some(found) = hls::embedded_playlist(&master_txt).map(str::to_string) else {
-                last_err = Some(eyre!(
-                    "{cand_master} is not a playlist and carries no stream link — the stream may have expired"
-                ));
+                last_err = Some(eyre!(e));
                 continue;
-            };
-            match fetch_text(http, &found, Flavor::referer_for(&found)).await {
-                Ok(txt) => {
-                    master_txt = txt;
-                    cand_master = found;
-                }
-                Err(e) => {
-                    debug!(candidate = %found, "embedded master unavailable, trying next: {e}");
-                    last_err = Some(e);
-                    continue;
-                }
             }
-        }
+        };
 
-        let ranked = hls::rank_variants_with_meta(&cand_master, &master_txt, max_height);
+        let ranked = hls::rank_variants_with_meta(&resolved.url, &resolved.body, max_height);
         let has_fitting = ranked
             .iter()
             .any(|v| v.height.is_none_or(|height| height <= max_height));
-        fetched_masters.push((cand_master, master_txt, idx == 0 && !first_master_failed));
+        fetched_masters.push((resolved.url, resolved.body, idx == 0 && !first_master_failed));
 
         if has_fitting {
             break;
@@ -202,7 +181,17 @@ pub async fn resolve_hls(
     for v in &ranked_variants {
         let host_attempts = variant_host_attempts(&v.url, first_master_failed);
         for attempt_url in host_attempts {
-            match fetch_text(http, &attempt_url, Flavor::referer_for(&attempt_url)).await {
+            let cached_media = fetched_masters
+                .iter()
+                .find(|(m_url, m_txt, _)| {
+                    m_url == &attempt_url && !m_txt.contains("#EXT-X-STREAM-INF:")
+                })
+                .map(|(_, m_txt, _)| m_txt.clone());
+            let fetched = match cached_media {
+                Some(txt) => Ok(txt),
+                None => fetch_text(http, &attempt_url, Flavor::headers_for).await,
+            };
+            match fetched {
                 Ok(txt) if hls::is_playlist(&txt) => {
                     let (duration_secs, seg_urls) = match parse_media_playlist(&attempt_url, &txt) {
                         Ok(parsed) => parsed,
@@ -271,7 +260,7 @@ pub(crate) async fn canary_probe(http: &Client, seg_urls: &[String]) -> bool {
     }
     for idx in [n / 2, n - 1] {
         let url = &seg_urls[idx];
-        match fetch_range_bytes(http, url, Flavor::referer_for(url), CANARY_RANGE).await {
+        match fetch_range_bytes(http, url, Flavor::headers_for, CANARY_RANGE).await {
             Ok((status, body))
                 if matches!(
                     status,
@@ -950,11 +939,22 @@ video5.jpeg
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
+        let playlist_hits = Arc::new(AtomicUsize::new(0));
+        let ph = Arc::clone(&playlist_hits);
         let seg_hits = Arc::new(AtomicUsize::new(0));
         let sh = Arc::clone(&seg_hits);
         let media = "#EXTM3U\n#EXTINF:4.0,\nvideo0.jpeg\n#EXTINF:4.0,\nvideo1.jpeg\n#EXTINF:4.0,\nvideo2.jpeg\n";
         let app = Router::new()
-            .route("/video.m3u8", get(move || async move { media }))
+            .route(
+                "/video.m3u8",
+                get(move || {
+                    let ph = Arc::clone(&ph);
+                    async move {
+                        ph.fetch_add(1, Ordering::SeqCst);
+                        media
+                    }
+                }),
+            )
             .route(
                 "/{seg}",
                 get(move || {
@@ -976,6 +976,288 @@ video5.jpeg
             .await
             .unwrap();
         assert_eq!(hls.segments.len(), 3);
+        assert_eq!(playlist_hits.load(Ordering::SeqCst), 1);
         assert_eq!(seg_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn resolve_hls_resolves_f4stream_embed_with_relative_png_segments_and_canary() {
+        use axum::extract::{Path as AxumPath, RawQuery};
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::Redirect;
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::{Arc, Mutex};
+
+        let mut ts = vec![0x47u8];
+        ts.resize(188, 0x22);
+
+        let master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720
+720p/index.txt
+";
+        let media = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXTINF:4.0,
+seg_00000.png
+#EXTINF:4.0,
+seg_00001.png
+#EXTINF:4.0,
+seg_00002.png
+#EXTINF:4.0,
+seg_00003.png
+#EXTINF:4.0,
+seg_00004.png
+#EXTINF:4.0,
+seg_00005.png
+#EXTINF:4.0,
+seg_00006.png
+#EXTINF:4.0,
+seg_00007.png
+#EXT-X-ENDLIST
+";
+
+        let seen_api = Arc::new(Mutex::new(
+            None::<(Option<String>, Option<String>, Option<String>)>,
+        ));
+        let seen_api_c = Arc::clone(&seen_api);
+        let probed_segs = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let probed_segs_c = Arc::clone(&probed_segs);
+        let ts_c = ts.clone();
+
+        let app = Router::new()
+            .route("/e/abc", get(|| async { Redirect::permanent("/e/abc-final") }))
+            .route(
+                "/e/abc-final",
+                get(|| async {
+                    r#"<div data-video-id="550e8400-e29b-41d4-a716-446655440000" data-api="/api/play/550e8400-e29b-41d4-a716-446655440000"></div>"#
+                }),
+            )
+            .route(
+                "/api/play/550e8400-e29b-41d4-a716-446655440000",
+                get(move |headers: HeaderMap, RawQuery(query): RawQuery| {
+                    let seen_api_c = Arc::clone(&seen_api_c);
+                    async move {
+                        let origin = headers
+                            .get(reqwest::header::ORIGIN)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let referer = headers
+                            .get(reqwest::header::REFERER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        *seen_api_c.lock().unwrap() = Some((origin, referer, query));
+                        r#"{"src":"/hls/abc/playlist.txt","url":"/v/tok-abc"}"#
+                    }
+                }),
+            )
+            .route("/hls/abc/playlist.txt", get(move || async move { master }))
+            .route("/hls/abc/720p/index.txt", get(move || async move { media }))
+            .route(
+                "/hls/abc/720p/{seg}",
+                get(move |AxumPath(seg): AxumPath<String>, headers: HeaderMap| {
+                    let probed_segs_c = Arc::clone(&probed_segs_c);
+                    let ts_c = ts_c.clone();
+                    async move {
+                        let range = headers
+                            .get(reqwest::header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let status = if range.is_some() {
+                            StatusCode::PARTIAL_CONTENT
+                        } else {
+                            StatusCode::OK
+                        };
+                        probed_segs_c.lock().unwrap().push((seg, range));
+                        (status, ts_c)
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = crate::util::http::build_client().unwrap();
+        let hls = resolve_hls(&client, &format!("{base}/e/abc"), 720)
+            .await
+            .unwrap();
+
+        assert_eq!(hls.height, Some(720));
+        assert_eq!(hls.variant_label, "720p");
+        assert_eq!(hls.variant_url, format!("{base}/hls/abc/720p/index.txt"));
+        assert!((hls.duration_secs - 32.0).abs() < 1e-6);
+        assert_eq!(hls.segments.len(), 8);
+        for (i, seg) in hls.segments.iter().enumerate() {
+            assert_eq!(
+                seg.primary_url,
+                format!("{base}/hls/abc/720p/seg_{i:05}.png")
+            );
+        }
+
+        let (origin, referer, query) = seen_api.lock().unwrap().clone().unwrap();
+        assert_eq!(origin.as_deref(), Some(base.as_str()));
+        assert_eq!(referer.as_deref(), Some(format!("{base}/").as_str()));
+        let parsed_query =
+            reqwest::Url::parse(&format!("http://localhost/?{}", query.unwrap())).unwrap();
+        let params: std::collections::HashMap<String, String> = parsed_query
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(params.get("ab").map(String::as_str), Some("0"));
+        assert_eq!(params.get("sb").map(String::as_str), Some("1"));
+        assert_eq!(
+            params.get("r").map(String::as_str),
+            Some("https://sextb.net/")
+        );
+
+        let probes = probed_segs.lock().unwrap().clone();
+        assert!(!probes.is_empty(), "canary_probe should have probed segments");
+        assert!(
+            probes
+                .iter()
+                .any(|(seg, range)| (seg == "seg_00004.png" || seg == "seg_00007.png")
+                    && range.as_deref() == Some(CANARY_RANGE)),
+            "expected canary probe on seg_00004.png or seg_00007.png with {CANARY_RANGE}, got {probes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_hls_falls_back_to_f4stream_url_field_when_src_fails() {
+        use axum::http::StatusCode;
+        use axum::response::Redirect;
+        use axum::routing::get;
+        use axum::Router;
+
+        let master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720
+720p/index.txt
+";
+        let media = "\
+#EXTM3U
+#EXTINF:4.0,
+seg_00000.png
+#EXTINF:4.0,
+seg_00001.png
+#EXT-X-ENDLIST
+";
+
+        let app = Router::new()
+            .route(
+                "/e/vid-fallback",
+                get(|| async { r#"<div data-api="/api/play/vid-fallback"></div>"# }),
+            )
+            .route(
+                "/api/play/vid-fallback",
+                get(|| async { r#"{"src":"/dead/playlist.txt","url":"/v/token"}"# }),
+            )
+            .route(
+                "/dead/playlist.txt",
+                get(|| async { (StatusCode::FORBIDDEN, "denied") }),
+            )
+            .route(
+                "/v/token",
+                get(|| async { Redirect::temporary("/edge/playlist.txt") }),
+            )
+            .route("/edge/playlist.txt", get(move || async move { master }))
+            .route("/edge/720p/index.txt", get(move || async move { media }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = crate::util::http::build_client().unwrap();
+        let hls = resolve_hls(&client, &format!("{base}/e/vid-fallback"), 720)
+            .await
+            .unwrap();
+
+        assert_eq!(hls.height, Some(720));
+        assert_eq!(hls.variant_url, format!("{base}/edge/720p/index.txt"));
+        assert_eq!(hls.segments.len(), 2);
+        assert_eq!(
+            hls.segments[0].primary_url,
+            format!("{base}/edge/720p/seg_00000.png")
+        );
+        assert_eq!(
+            hls.segments[1].primary_url,
+            format!("{base}/edge/720p/seg_00001.png")
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_hls_keeps_legacy_m3u8_embed_fallback() {
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::{Arc, Mutex};
+
+        let base_holder = Arc::new(Mutex::new(String::new()));
+        let base_holder_c = Arc::clone(&base_holder);
+
+        let master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1280x720
+720p/video.m3u8
+";
+        let media = "\
+#EXTM3U
+#EXTINF:5.0,
+video0.jpeg
+#EXTINF:5.0,
+video1.jpeg
+#EXT-X-ENDLIST
+";
+
+        let app = Router::new()
+            .route(
+                "/legacy-embed",
+                get(move || {
+                    let base = base_holder_c.lock().unwrap().clone();
+                    async move {
+                        format!(
+                            r#"<html><script>jwplayer("v").setup({{sources:[{{file:"{base}/legacy/master.m3u8"}}]}})</script></html>"#
+                        )
+                    }
+                }),
+            )
+            .route("/legacy/master.m3u8", get(move || async move { master }))
+            .route(
+                "/legacy/720p/video.m3u8",
+                get(move || async move { media }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        *base_holder.lock().unwrap() = base.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = crate::util::http::build_client().unwrap();
+        let hls = resolve_hls(&client, &format!("{base}/legacy-embed"), 720)
+            .await
+            .unwrap();
+
+        assert_eq!(hls.height, Some(720));
+        assert_eq!(hls.variant_url, format!("{base}/legacy/720p/video.m3u8"));
+        assert!((hls.duration_secs - 10.0).abs() < 1e-6);
+        assert_eq!(hls.segments.len(), 2);
+        assert_eq!(
+            hls.segments[0].primary_url,
+            format!("{base}/legacy/720p/video0.jpeg")
+        );
+        assert_eq!(
+            hls.segments[1].primary_url,
+            format!("{base}/legacy/720p/video1.jpeg")
+        );
     }
 }

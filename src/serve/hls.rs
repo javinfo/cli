@@ -8,9 +8,8 @@ static STREAM_INF_BANDWIDTH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|[,:\s])BANDWIDTH=(\d+)").expect("stream-inf bandwidth regex")
 });
 
-static EXT_X_KEY_ENCRYPTED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^#EXT-X-KEY:.*METHOD=([^,\s]+)").expect("ext-x-key regex")
-});
+static EXT_X_KEY_ENCRYPTED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^#EXT-X-KEY:.*METHOD=([^,\s]+)").expect("ext-x-key regex"));
 
 static JPEG_SEG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^(video\d+)\.jpe?g\s*$").expect("jpeg segment regex"));
@@ -108,8 +107,15 @@ fn variant_sort_key(
     }
 }
 
-/// Resolve an absolute, root-relative (`/path`), or directory-relative URL.
+/// Resolve an absolute, root-relative (`/path`), protocol-relative, or
+/// directory-relative URL against `page_url`.
 pub fn resolve_url(page_url: &str, base_dir: &str, target: &str) -> String {
+    if let Some(joined) = reqwest::Url::parse(page_url)
+        .ok()
+        .and_then(|u| u.join(target).ok())
+    {
+        return joined.into();
+    }
     if target.starts_with("http://") || target.starts_with("https://") {
         return target.to_string();
     }
@@ -121,12 +127,11 @@ pub fn resolve_url(page_url: &str, base_dir: &str, target: &str) -> String {
     format!("{base_dir}{}", target.trim_start_matches("./"))
 }
 
-fn origin_of(url: &str) -> Option<&str> {
-    let scheme_end = url.find("://")? + 3;
-    match url[scheme_end..].find('/') {
-        Some(idx) => Some(&url[..scheme_end + idx]),
-        None => Some(url),
-    }
+pub fn origin_of(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    u.origin()
+        .is_tuple()
+        .then(|| u.origin().ascii_serialization())
 }
 
 /// Return a reason when a media playlist requires unsupported HLS features:
@@ -186,28 +191,24 @@ pub fn embedded_playlist(page: &str) -> Option<&str> {
 
 /// Relabel disguised MPEG-TS segments (`.jpeg` / `.jpg` → `.ts`).
 pub fn rewrite_segment_names(playlist: &str) -> String {
-    JPEG_SEG
-        .replace_all(playlist, "$1.ts")
-        .into_owned()
+    JPEG_SEG.replace_all(playlist, "$1.ts").into_owned()
 }
 
-/// Rewrite a playlist whose segments are **absolute** URLs into local
-/// `videoN.ts` names, returning the URL table indexed by N.
+/// Rewrite media playlist segments (absolute, root-relative, or relative)
+/// into local `videoN.ts` names, returning the resolved URL table indexed by N.
 ///
-/// sextb's segments sit on googleusercontent rather than beside the playlist,
-/// each with its own signed query string, so there is no shared directory to
-/// append a name to — the resolved URLs have to be carried in the session
-/// instead. Emitting the same `videoN.ts` shape missav produces keeps the
-/// router's segment route and `count_ts_segments` working unchanged.
-pub fn rewrite_absolute_segments(playlist: &str) -> (String, Vec<String>) {
+/// Emitting the same `videoN.ts` shape missav produces keeps the router's
+/// segment route and `count_ts_segments` working unchanged.
+pub fn rewrite_segments_to_table(playlist: &str, variant_url: &str) -> (String, Vec<String>) {
+    let base_dir = dirname(variant_url);
     let mut urls: Vec<String> = Vec::new();
     let mut out = String::with_capacity(playlist.len());
 
     for line in playlist.lines() {
         let trimmed = line.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.starts_with("http") {
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
             out.push_str(&format!("video{}.ts", urls.len()));
-            urls.push(trimmed.to_string());
+            urls.push(resolve_url(variant_url, &base_dir, trimmed));
         } else {
             out.push_str(line);
         }
@@ -290,11 +291,15 @@ pub fn alt_bases(ranked_variants: &[String], primary_base: &str) -> Vec<String> 
     out
 }
 
-/// Directory portion of a URL (everything up to and including the last `/`).
+/// Directory portion of a URL (everything up to and including the last `/`
+/// before any `?` or `#`, and after `://`).
 pub fn dirname(url: &str) -> String {
-    match url.rfind('/') {
-        Some(i) => url[..=i].to_string(),
-        None => url.to_string(),
+    let without_qf = url.split(['?', '#']).next().unwrap_or(url);
+    let path_start = without_qf.find("://").map(|i| i + 3).unwrap_or(0);
+    match without_qf[path_start..].rfind('/') {
+        Some(rel) => without_qf[..=path_start + rel].to_string(),
+        None if path_start > 0 => format!("{without_qf}/"),
+        None => without_qf.to_string(),
     }
 }
 
@@ -382,22 +387,58 @@ https://lh3.googleusercontent.com/d/1RhykhFPtJiuL1gGZSDYmI_XwcYM1QLg8=d\n\
 https://lh3.googleusercontent.com/d/183IFbQf2EkYRvZ0lmtbH5VTmwK-du5XG=d\n";
 
     #[test]
-    fn absolute_segments_become_local_names_and_a_url_table() {
-        let (body, urls) = rewrite_absolute_segments(SEXTB);
+    fn segments_become_local_names_and_a_resolved_url_table() {
+        let (body, urls) =
+            rewrite_segments_to_table(SEXTB, "https://cdn.turboviplay.com/data3/a/a.m3u8");
         assert!(body.contains("video0.ts"));
         assert!(body.contains("video1.ts"));
-        assert!(!body.contains("googleusercontent"), "upstream URLs must not leak to the player");
+        assert!(
+            !body.contains("googleusercontent"),
+            "upstream URLs must not leak to the player"
+        );
         assert_eq!(urls.len(), 2);
-        assert!(urls[0].ends_with("1QLg8=d"), "the signed suffix must survive");
+        assert!(
+            urls[0].ends_with("1QLg8=d"),
+            "the signed suffix must survive"
+        );
         // The router and the meta line both count on this staying `videoN.ts`.
         assert_eq!(count_ts_segments(&body), 2);
     }
 
     #[test]
-    fn absolute_rewrite_keeps_directives_and_ignores_comments() {
-        let (body, _) = rewrite_absolute_segments(SEXTB);
+    fn segment_table_rewrite_keeps_directives_and_resolves_relative_urls() {
+        let (body, _) =
+            rewrite_segments_to_table(SEXTB, "https://cdn.turboviplay.com/data3/a/a.m3u8");
         assert!(body.contains("#EXT-X-TARGETDURATION:5"));
         assert_eq!(body.matches("#EXTINF:5.000000,").count(), 2);
+
+        let mixed = "#EXTM3U\n\
+#EXT-X-TARGETDURATION:4\n\
+#EXTINF:4.0,\n\
+seg_00000.png\n\
+#EXTINF:4.0,\n\
+./seg_00001.png\n\
+#EXTINF:4.0,\n\
+/other/seg_00002.png\n\
+#EXTINF:4.0,\n\
+https://cdn.example/abs/seg_00003.png?sig=1\n";
+        let (rewritten, urls) =
+            rewrite_segments_to_table(mixed, "https://edge1.f4s.top/hls/abc/playlist.txt");
+        assert_eq!(count_ts_segments(&rewritten), 4);
+        assert!(rewritten.contains("video0.ts"));
+        assert!(rewritten.contains("video1.ts"));
+        assert!(rewritten.contains("video2.ts"));
+        assert!(rewritten.contains("video3.ts"));
+        assert!(!rewritten.contains("seg_00000.png"));
+        assert_eq!(
+            urls,
+            vec![
+                "https://edge1.f4s.top/hls/abc/seg_00000.png",
+                "https://edge1.f4s.top/hls/abc/seg_00001.png",
+                "https://edge1.f4s.top/other/seg_00002.png",
+                "https://cdn.example/abs/seg_00003.png?sig=1",
+            ]
+        );
     }
 
     #[test]
@@ -540,7 +581,10 @@ audio-or-unknown-high/video.m3u8
 
     #[test]
     fn rejects_encrypted_and_ext_x_map_playlists() {
-        assert_eq!(unsupported_playlist_reason("#EXTM3U\n#EXT-X-KEY:METHOD=NONE\nseg.ts\n"), None);
+        assert_eq!(
+            unsupported_playlist_reason("#EXTM3U\n#EXT-X-KEY:METHOD=NONE\nseg.ts\n"),
+            None
+        );
         assert!(
             unsupported_playlist_reason("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\nseg.ts\n")
                 .unwrap()
@@ -572,5 +616,53 @@ audio-or-unknown-high/video.m3u8
         assert_eq!(TS_NULL_PACKET.len(), 188);
         assert_eq!(&TS_NULL_PACKET[..4], &[0x47, 0x1F, 0xFF, 0x10]);
         assert!(TS_NULL_PACKET[4..].iter().all(|&b| b == 0xFF));
+    }
+
+    #[test]
+    fn resolves_crlf_dotdot_scheme_relative_uppercase_query_and_byterange() {
+        let playlist = "#EXTM3U\r\n\
+#EXT-X-VERSION:4\r\n\
+#EXT-X-BYTERANGE:1024@0\r\n\
+#EXTINF:4.0,\r\n\
+../seg_00000.png\r\n\
+#EXT-X-BYTERANGE:2048@1024\r\n\
+#EXTINF:4.0,\r\n\
+//cdn.f4s.top/seg.png\r\n\
+#EXTINF:4.0,\r\n\
+HTTPS://CDN.EXAMPLE/abs/seg_00002.png?sig=1\r\n\
+#EXTINF:4.0,\r\n\
+seg_00003.png\r\n";
+        let variant_url = "https://edge1.f4s.top/hls/abc/playlist.txt?r=https://sextb.net/&sig=a/b";
+        assert_eq!(dirname(variant_url), "https://edge1.f4s.top/hls/abc/");
+        assert_eq!(dirname("https://host?id=1"), "https://host/");
+
+        let (rewritten, urls) = rewrite_segments_to_table(playlist, variant_url);
+        assert!(rewritten.contains("#EXT-X-BYTERANGE:1024@0\n"));
+        assert!(rewritten.contains("#EXT-X-BYTERANGE:2048@1024\n"));
+        assert!(!rewritten.contains('\r'));
+        assert_eq!(count_ts_segments(&rewritten), 4);
+        assert_eq!(
+            urls,
+            vec![
+                "https://edge1.f4s.top/hls/seg_00000.png",
+                "https://cdn.f4s.top/seg.png",
+                "https://cdn.example/abs/seg_00002.png?sig=1",
+                "https://edge1.f4s.top/hls/abc/seg_00003.png",
+            ]
+        );
+    }
+
+    #[test]
+    fn origin_of_strips_userinfo_and_query() {
+        assert_eq!(
+            origin_of("https://user:pass@f4splay.vip:443/e/123").as_deref(),
+            Some("https://f4splay.vip")
+        );
+        assert_eq!(
+            origin_of("https://host?id=1").as_deref(),
+            Some("https://host")
+        );
+        assert_eq!(origin_of("file:///tmp/playlist.m3u8"), None);
+        assert_eq!(origin_of("not-a-url"), None);
     }
 }

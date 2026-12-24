@@ -254,6 +254,10 @@ async fn handle_open(state: &AppState, p: OpenParams) -> ControlResponse {
         host_state: std::sync::Arc::new(crate::serve::flavor::SurritHostState::new(false)),
         seg_ext: ".jpeg".to_string(),
         segments: Vec::new(),
+        embed_url: None,
+        segment_gen: 0,
+        refresh_cooldown_until: None,
+        refresh_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         created_at: std::time::Instant::now(),
         expires_at: session::ttl_from_hours(p.ttl_hours),
     };
